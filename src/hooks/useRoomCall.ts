@@ -1,0 +1,448 @@
+'use client';
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { createClient } from '@/lib/supabase/client';
+import { soundEffects } from '@/lib/sound/sound-effects';
+import { AudioLevelDetector } from '@/lib/webrtc/audio-level';
+import {
+  acquireCameraTrack,
+  acquireMicrophoneTrack,
+  acquireScreenShareStream,
+  stopStreamSafely,
+  stopTrackSafely,
+} from '@/lib/webrtc/media-controller';
+import { PeerManager, type RemotePeerSnapshot } from '@/lib/webrtc/peer-manager';
+import {
+  measureConnectionQuality,
+  type ConnectionQualitySnapshot,
+} from '@/lib/webrtc/stats-monitor';
+
+interface UseRoomCallOptions {
+  roomId: string | null;
+  selfUserId: string;
+  participantIds: string[];
+  onNotify: (msg: string, tone?: 'info' | 'error') => void;
+}
+
+const IDLE_QUALITY: ConnectionQualitySnapshot = {
+  level: 'idle',
+  rttMs: null,
+  packetLossPct: null,
+  peerCount: 0,
+};
+
+export function useRoomCall({
+  roomId,
+  selfUserId,
+  participantIds,
+  onNotify,
+}: UseRoomCallOptions) {
+  const [micEnabled, setMicEnabled] = useState(false);
+  const [deafened, setDeafened] = useState(false);
+  const [cameraEnabled, setCameraEnabled] = useState(false);
+  const [screenSharing, setScreenSharing] = useState(false);
+  const [localSpeaking, setLocalSpeaking] = useState(false);
+  const [localCameraStream, setLocalCameraStream] = useState<MediaStream | null>(null);
+  const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
+  const [watchingScreenUserId, setWatchingScreenUserId] = useState<string | null>(null);
+  const [remotePeers, setRemotePeers] = useState<Map<string, RemotePeerSnapshot>>(
+    () => new Map()
+  );
+  const [connectionQuality, setConnectionQuality] =
+    useState<ConnectionQualitySnapshot>(IDLE_QUALITY);
+  const [cameraBusy, setCameraBusy] = useState(false);
+  const [screenBusy, setScreenBusy] = useState(false);
+
+  const peerManagerRef = useRef<PeerManager | null>(null);
+  const audioTrackRef = useRef<MediaStreamTrack | null>(null);
+  const cameraTrackRef = useRef<MediaStreamTrack | null>(null);
+  const screenStreamRef = useRef<MediaStream | null>(null);
+  const detectorRef = useRef<AudioLevelDetector | null>(null);
+  const deafenedRef = useRef(false);
+  const watchingRef = useRef<string | null>(null);
+  const notifyRef = useRef(onNotify);
+  const participantIdsRef = useRef(participantIds);
+  const roomIdRef = useRef(roomId);
+
+  deafenedRef.current = deafened;
+  watchingRef.current = watchingScreenUserId;
+  notifyRef.current = onNotify;
+  participantIdsRef.current = participantIds;
+  roomIdRef.current = roomId;
+
+  const syncServerScreenFlag = useCallback((targetRoomId: string, active: boolean) => {
+    void fetch(`/api/rooms/${targetRoomId}/media-state`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ isScreenSharing: active }),
+    }).catch(() => {});
+  }, []);
+
+  // Main lifecycle: connect WebRTC + acquire default microphone when entering a room
+  useEffect(() => {
+    if (!roomId) {
+      setMicEnabled(false);
+      setDeafened(false);
+      setCameraEnabled(false);
+      setScreenSharing(false);
+      setLocalSpeaking(false);
+      setLocalCameraStream(null);
+      setLocalScreenStream(null);
+      setWatchingScreenUserId(null);
+      setRemotePeers(new Map());
+      setConnectionQuality(IDLE_QUALITY);
+      return;
+    }
+
+    let cancelled = false;
+    const supabase = createClient();
+    const detector = new AudioLevelDetector();
+    detectorRef.current = detector;
+
+    setCameraEnabled(false);
+    setScreenSharing(false);
+    setDeafened(false);
+    setLocalSpeaking(false);
+    setLocalCameraStream(null);
+    setLocalScreenStream(null);
+    setWatchingScreenUserId(null);
+    setRemotePeers(new Map());
+    setConnectionQuality(IDLE_QUALITY);
+
+    const signalChannel = supabase.channel(`room:${roomId}:signal`, {
+      config: {
+        broadcast: { self: false },
+      },
+    });
+
+    const manager = new PeerManager({
+      selfId: selfUserId,
+      channel: signalChannel,
+      initialFlags: {
+        micEnabled: false,
+        cameraEnabled: false,
+        deafened: false,
+        speaking: false,
+        screenSharing: false,
+      },
+      onPeersChange: (nextPeers) => {
+        if (!cancelled) {
+          setRemotePeers(nextPeers);
+        }
+      },
+      onPeerConnectedEvent: () => {
+        if (!cancelled) {
+          soundEffects.playJoinRoom(deafenedRef.current);
+        }
+      },
+      onPeerDisconnectedEvent: () => {
+        if (!cancelled) {
+          soundEffects.playLeaveRoom(deafenedRef.current);
+        }
+      },
+    });
+
+    peerManagerRef.current = manager;
+
+    signalChannel
+      .on('broadcast', { event: 'signal' }, ({ payload }) => {
+        void manager.handleSignal(payload);
+      })
+      .subscribe(async (status) => {
+        if (cancelled || status !== 'SUBSCRIBED') return;
+
+        soundEffects.playJoinRoom(false);
+        const { track, errorMessage } = await acquireMicrophoneTrack();
+
+        if (cancelled) {
+          stopTrackSafely(track);
+          return;
+        }
+
+        if (track) {
+          audioTrackRef.current = track;
+          track.enabled = true;
+          setMicEnabled(true);
+          manager.setLocalAudioTrack(track);
+          manager.updateLocalFlags({ micEnabled: true });
+
+          detector.start(track, (speaking) => {
+            if (cancelled) return;
+            setLocalSpeaking(speaking);
+            manager.broadcastSpeaking(speaking);
+          });
+        } else {
+          setMicEnabled(false);
+          if (errorMessage) {
+            notifyRef.current(errorMessage, 'error');
+          }
+        }
+
+        // Only mark PeerManager ready AFTER channel is SUBSCRIBED & mic is acquired
+        // so the very first SDP Offer always carries live audio and is never dropped!
+        manager.markReady(participantIdsRef.current);
+      });
+
+    const statsTimer = window.setInterval(async () => {
+      if (cancelled || !peerManagerRef.current) return;
+      const snapshot = await measureConnectionQuality(
+        peerManagerRef.current.getPeerConnections()
+      );
+      if (!cancelled) {
+        setConnectionQuality(snapshot);
+      }
+    }, 3000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(statsTimer);
+      detector.stop();
+      detectorRef.current = null;
+
+      manager.destroy();
+      peerManagerRef.current = null;
+
+      stopTrackSafely(audioTrackRef.current);
+      audioTrackRef.current = null;
+      stopTrackSafely(cameraTrackRef.current);
+      cameraTrackRef.current = null;
+      stopStreamSafely(screenStreamRef.current);
+      screenStreamRef.current = null;
+
+      void supabase.removeChannel(signalChannel);
+    };
+  }, [roomId, selfUserId]);
+
+  useEffect(() => {
+    if (!roomId || !peerManagerRef.current) return;
+    peerManagerRef.current.syncParticipantIds(participantIds);
+  }, [roomId, participantIds]);
+
+  // Auto-stop watching if the watched presenter stopped sharing or left the room
+  useEffect(() => {
+    if (!watchingScreenUserId) return;
+    if (watchingScreenUserId === selfUserId) {
+      if (!screenSharing) setWatchingScreenUserId(null);
+      return;
+    }
+    const peer = remotePeers.get(watchingScreenUserId);
+    if (!peer || !peer.flags.screenSharing) {
+      setWatchingScreenUserId(null);
+    }
+  }, [remotePeers, screenSharing, selfUserId, watchingScreenUserId]);
+
+  const toggleMic = useCallback(async () => {
+    if (!roomId || !peerManagerRef.current) return;
+
+    if (!micEnabled && !audioTrackRef.current) {
+      const { track, errorMessage } = await acquireMicrophoneTrack();
+      if (!track) {
+        if (errorMessage) notifyRef.current(errorMessage, 'error');
+        return;
+      }
+      audioTrackRef.current = track;
+      track.enabled = true;
+      peerManagerRef.current.setLocalAudioTrack(track);
+
+      if (detectorRef.current) {
+        detectorRef.current.start(track, (speaking) => {
+          setLocalSpeaking(speaking);
+          peerManagerRef.current?.broadcastSpeaking(speaking);
+        });
+      }
+
+      if (deafenedRef.current) {
+        setDeafened(false);
+      }
+      setMicEnabled(true);
+      soundEffects.playMicToggle(true);
+      peerManagerRef.current.updateLocalFlags({ micEnabled: true, deafened: false });
+      return;
+    }
+
+    const nextMic = !micEnabled;
+    if (audioTrackRef.current) {
+      audioTrackRef.current.enabled = nextMic;
+    }
+
+    const nextDeafened = nextMic ? false : deafenedRef.current;
+    if (nextMic && deafenedRef.current) {
+      setDeafened(false);
+    }
+
+    setMicEnabled(nextMic);
+    if (!nextMic) {
+      setLocalSpeaking(false);
+      peerManagerRef.current.broadcastSpeaking(false);
+    }
+
+    soundEffects.playMicToggle(nextMic);
+    peerManagerRef.current.updateLocalFlags({
+      micEnabled: nextMic,
+      deafened: nextDeafened,
+    });
+  }, [micEnabled, roomId]);
+
+  const toggleDeafen = useCallback(() => {
+    if (!roomId || !peerManagerRef.current) return;
+
+    const nextDeafened = !deafened;
+    setDeafened(nextDeafened);
+
+    if (nextDeafened) {
+      if (audioTrackRef.current) {
+        audioTrackRef.current.enabled = false;
+      }
+      setMicEnabled(false);
+      setLocalSpeaking(false);
+      peerManagerRef.current.broadcastSpeaking(false);
+      soundEffects.playDeafenToggle(true);
+      peerManagerRef.current.updateLocalFlags({ deafened: true, micEnabled: false });
+    } else {
+      // REQ-121: keep mic muted when exiting Deafen
+      soundEffects.playDeafenToggle(false);
+      peerManagerRef.current.updateLocalFlags({ deafened: false, micEnabled: false });
+    }
+  }, [deafened, roomId]);
+
+  const toggleCamera = useCallback(async () => {
+    if (!roomId || !peerManagerRef.current || cameraBusy) return;
+
+    if (cameraEnabled) {
+      peerManagerRef.current.setLocalCameraTrack(null);
+      stopTrackSafely(cameraTrackRef.current);
+      cameraTrackRef.current = null;
+      setLocalCameraStream(null);
+      setCameraEnabled(false);
+      peerManagerRef.current.updateLocalFlags({ cameraEnabled: false });
+      return;
+    }
+
+    setCameraBusy(true);
+    try {
+      const { track, errorMessage } = await acquireCameraTrack();
+      if (!track) {
+        if (errorMessage) notifyRef.current(errorMessage, 'error');
+        return;
+      }
+
+      cameraTrackRef.current = track;
+      setLocalCameraStream(new MediaStream([track]));
+      setCameraEnabled(true);
+      peerManagerRef.current.setLocalCameraTrack(track);
+      peerManagerRef.current.updateLocalFlags({ cameraEnabled: true });
+
+      track.onended = () => {
+        peerManagerRef.current?.setLocalCameraTrack(null);
+        cameraTrackRef.current = null;
+        setLocalCameraStream(null);
+        setCameraEnabled(false);
+        peerManagerRef.current?.updateLocalFlags({ cameraEnabled: false });
+      };
+    } finally {
+      setCameraBusy(false);
+    }
+  }, [cameraBusy, cameraEnabled, roomId]);
+
+  const stopLocalScreenShare = useCallback(() => {
+    peerManagerRef.current?.setLocalScreenStream(null, null);
+    stopStreamSafely(screenStreamRef.current);
+    screenStreamRef.current = null;
+    setLocalScreenStream(null);
+    setScreenSharing(false);
+    peerManagerRef.current?.updateLocalFlags({
+      screenSharing: false,
+      screenStreamId: null,
+    });
+
+    if (watchingRef.current === selfUserId) {
+      setWatchingScreenUserId(null);
+    }
+    if (roomIdRef.current) {
+      syncServerScreenFlag(roomIdRef.current, false);
+    }
+  }, [selfUserId, syncServerScreenFlag]);
+
+  const toggleScreenShare = useCallback(async () => {
+    if (!roomId || !peerManagerRef.current || screenBusy) return;
+
+    if (screenSharing) {
+      stopLocalScreenShare();
+      notifyRef.current('Đã dừng chia sẻ màn hình.');
+      return;
+    }
+
+    setScreenBusy(true);
+    try {
+      const { stream, videoTrack, cancelled, errorMessage } = await acquireScreenShareStream();
+      if (cancelled) return;
+      if (!stream || !videoTrack) {
+        if (errorMessage) notifyRef.current(errorMessage, 'error');
+        return;
+      }
+
+      screenStreamRef.current = stream;
+      setLocalScreenStream(stream);
+      setScreenSharing(true);
+
+      peerManagerRef.current.setLocalScreenStream(stream, videoTrack);
+      peerManagerRef.current.updateLocalFlags({
+        screenSharing: true,
+        screenStreamId: stream.id,
+      });
+      syncServerScreenFlag(roomId, true);
+      notifyRef.current('Đang phát màn hình (mục tiêu 720p 60fps).');
+
+      videoTrack.onended = () => {
+        stopLocalScreenShare();
+      };
+    } finally {
+      setScreenBusy(false);
+    }
+  }, [roomId, screenBusy, screenSharing, stopLocalScreenShare, syncServerScreenFlag]);
+
+  // REQ-040 & REQ-044: each viewer watches at most 1 screen stream at a time, with 1 retry if stream takes >1.5s
+  const watchScreen = useCallback(
+    (targetUserId: string | null) => {
+      const prev = watchingRef.current;
+      if (prev && prev !== selfUserId && prev !== targetUserId) {
+        peerManagerRef.current?.stopWatchingScreen(prev);
+      }
+
+      setWatchingScreenUserId(targetUserId);
+
+      if (targetUserId && targetUserId !== selfUserId) {
+        peerManagerRef.current?.requestWatchScreen(targetUserId);
+        window.setTimeout(() => {
+          if (
+            watchingRef.current === targetUserId &&
+            !peerManagerRef.current?.hasRemoteScreenStream(targetUserId)
+          ) {
+            peerManagerRef.current?.requestWatchScreen(targetUserId);
+          }
+        }, 1500);
+      }
+    },
+    [selfUserId]
+  );
+
+  return {
+    micEnabled,
+    deafened,
+    cameraEnabled,
+    cameraBusy,
+    screenSharing,
+    screenBusy,
+    localSpeaking,
+    localCameraStream,
+    localScreenStream,
+    watchingScreenUserId,
+    remotePeers,
+    connectionQuality,
+    toggleMic,
+    toggleDeafen,
+    toggleCamera,
+    toggleScreenShare,
+    watchScreen,
+  };
+}

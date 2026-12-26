@@ -1,0 +1,208 @@
+'use client';
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { RealtimeChannel } from '@supabase/supabase-js';
+import { createClient } from '@/lib/supabase/client';
+
+export interface ProfileBroadcastPayload {
+  userId: string;
+  display_name: string;
+  avatar_url: string | null;
+}
+
+interface UseWorkspaceRealtimeOptions {
+  currentUserId: string;
+  currentRoomId: string | null;
+  onRoomsChanged: () => void;
+  onMembersChanged: () => void;
+  onRemoteProfileUpdated: (payload: ProfileBroadcastPayload) => void;
+  onForceKick: (reason: string) => void;
+  onForceLogout: (reason: string) => void;
+}
+
+export function useWorkspaceRealtime({
+  currentUserId,
+  currentRoomId,
+  onRoomsChanged,
+  onMembersChanged,
+  onRemoteProfileUpdated,
+  onForceKick,
+  onForceLogout,
+}: UseWorkspaceRealtimeOptions) {
+  const [onlineUserIds, setOnlineUserIds] = useState<Set<string>>(() => new Set([currentUserId]));
+  const channelRef = useRef<RealtimeChannel | null>(null);
+
+  const handlersRef = useRef({
+    onRoomsChanged,
+    onMembersChanged,
+    onRemoteProfileUpdated,
+    onForceKick,
+    onForceLogout,
+  });
+  handlersRef.current = {
+    onRoomsChanged,
+    onMembersChanged,
+    onRemoteProfileUpdated,
+    onForceKick,
+    onForceLogout,
+  };
+
+  const roomIdRef = useRef(currentRoomId);
+  roomIdRef.current = currentRoomId;
+
+  const broadcastProfileUpdate = useCallback((payload: ProfileBroadcastPayload) => {
+    if (!channelRef.current) return;
+    void channelRef.current.send({
+      type: 'broadcast',
+      event: 'profile-updated',
+      payload,
+    });
+  }, []);
+
+  const broadcastRoomsChanged = useCallback(() => {
+    if (!channelRef.current) return;
+    void channelRef.current.send({
+      type: 'broadcast',
+      event: 'rooms-updated',
+      payload: { actorId: currentUserId },
+    });
+  }, [currentUserId]);
+
+  useEffect(() => {
+    const supabase = createClient();
+
+    let roomsDebounce: number | null = null;
+    let membersDebounce: number | null = null;
+
+    const scheduleRoomsRefresh = () => {
+      if (roomsDebounce !== null) window.clearTimeout(roomsDebounce);
+      roomsDebounce = window.setTimeout(() => {
+        roomsDebounce = null;
+        handlersRef.current.onRoomsChanged();
+      }, 140);
+    };
+
+    const scheduleMembersRefresh = () => {
+      if (membersDebounce !== null) window.clearTimeout(membersDebounce);
+      membersDebounce = window.setTimeout(() => {
+        membersDebounce = null;
+        handlersRef.current.onMembersChanged();
+      }, 140);
+    };
+
+    const channel = supabase.channel('workspace:presence', {
+      config: {
+        presence: { key: currentUserId },
+        broadcast: { self: false },
+      },
+    });
+    channelRef.current = channel;
+
+    channel
+      .on('presence', { event: 'sync' }, () => {
+        const state = channel.presenceState();
+        const ids = new Set<string>(Object.keys(state));
+        ids.add(currentUserId);
+        setOnlineUserIds(ids);
+      })
+      .on('broadcast', { event: 'profile-updated' }, ({ payload }) => {
+        if (payload?.userId && typeof payload.display_name === 'string') {
+          handlersRef.current.onRemoteProfileUpdated({
+            userId: payload.userId,
+            display_name: payload.display_name,
+            avatar_url: payload.avatar_url ?? null,
+          });
+        }
+      })
+      .on('broadcast', { event: 'rooms-updated' }, ({ payload }) => {
+        if (payload?.actorId === currentUserId) return;
+        scheduleRoomsRefresh();
+        scheduleMembersRefresh();
+      })
+      .on('broadcast', { event: 'users-updated' }, ({ payload }) => {
+        if (payload?.actorId === currentUserId) return;
+        scheduleMembersRefresh();
+        scheduleRoomsRefresh();
+      })
+      .on('broadcast', { event: 'force-kick' }, ({ payload }) => {
+        if (payload?.targetUserId === currentUserId) {
+          handlersRef.current.onForceKick(
+            typeof payload.reason === 'string'
+              ? payload.reason
+              : 'Bạn đã được mời ra khỏi phòng.'
+          );
+        }
+        scheduleRoomsRefresh();
+      })
+      .on('broadcast', { event: 'force-logout' }, ({ payload }) => {
+        if (payload?.targetUserId === currentUserId) {
+          handlersRef.current.onForceLogout(
+            typeof payload.reason === 'string'
+              ? payload.reason
+              : 'Tài khoản của bạn đã bị khóa.'
+          );
+        }
+      })
+      .subscribe(async (status) => {
+        if (status === 'SUBSCRIBED') {
+          await channel.track({
+            user_id: currentUserId,
+            online_at: new Date().toISOString(),
+          });
+        }
+      });
+
+    return () => {
+      if (roomsDebounce !== null) window.clearTimeout(roomsDebounce);
+      if (membersDebounce !== null) window.clearTimeout(membersDebounce);
+      channelRef.current = null;
+      void supabase.removeChannel(channel);
+    };
+  }, [currentUserId]);
+
+  useEffect(() => {
+    if (!currentRoomId) return;
+
+    const sendHeartbeat = (action: 'ping' | 'reconnecting') => {
+      void fetch(`/api/rooms/${currentRoomId}/heartbeat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      }).catch(() => {});
+    };
+
+    const interval = window.setInterval(() => {
+      if (navigator.onLine) {
+        sendHeartbeat('ping');
+      }
+    }, 15_000);
+
+    const handleOffline = () => {
+      sendHeartbeat('reconnecting');
+    };
+
+    const handleOnline = () => {
+      sendHeartbeat('ping');
+      handlersRef.current.onRoomsChanged();
+    };
+
+    const handlePageHide = () => {
+      if (roomIdRef.current && navigator.sendBeacon) {
+        navigator.sendBeacon(`/api/rooms/${roomIdRef.current}/leave`);
+      }
+    };
+
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('pagehide', handlePageHide);
+
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [currentRoomId]);
+
+  return { onlineUserIds, broadcastProfileUpdate, broadcastRoomsChanged };
+}

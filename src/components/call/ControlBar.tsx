@@ -1,0 +1,178 @@
+'use client';
+
+import {
+  Mic,
+  MicOff,
+  Headphones,
+  HeadphoneOff,
+  Video,
+  VideoOff,
+  MonitorUp,
+  MonitorOff,
+  PhoneOff,
+  Loader2,
+  SignalHigh,
+  SignalMedium,
+  SignalLow,
+} from 'lucide-react';
+import type { ConnectionQualitySnapshot } from '@/lib/webrtc/stats-monitor';
+
+interface ControlBarProps {
+  micEnabled: boolean;
+  deafened: boolean;
+  cameraEnabled: boolean;
+  cameraBusy: boolean;
+  screenSharing: boolean;
+  screenBusy: boolean;
+  leaving: boolean;
+  connectionQuality: ConnectionQualitySnapshot;
+  onToggleMic: () => void;
+  onToggleDeafen: () => void;
+  onToggleCamera: () => void;
+  onToggleScreenShare: () => void;
+  onLeave: () => void;
+}
+
+export function ControlBar({
+  micEnabled,
+  deafened,
+  cameraEnabled,
+  cameraBusy,
+  screenSharing,
+  screenBusy,
+  leaving,
+  connectionQuality,
+  onToggleMic,
+  onToggleDeafen,
+  onToggleCamera,
+  onToggleScreenShare,
+  onLeave,
+}: ControlBarProps) {
+  const qualityMeta =
+    connectionQuality.level === 'poor'
+      ? { label: 'Kết nối yếu', color: 'text-red-400', Icon: SignalLow }
+      : connectionQuality.level === 'fair'
+        ? { label: 'Trung bình', color: 'text-amber-400', Icon: SignalMedium }
+        : { label: 'Kết nối tốt', color: 'text-emerald-400', Icon: SignalHigh };
+
+  const QualityIcon = qualityMeta.Icon;
+  const qualityTitle =
+    connectionQuality.peerCount === 0
+      ? 'Đang chờ thành viên khác tham gia phòng'
+      : `${qualityMeta.label} • RTT: ${connectionQuality.rttMs ?? '--'} ms • Mất gói: ${connectionQuality.packetLossPct ?? 0}%`;
+
+  return (
+    <div
+      style={{ paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))' }}
+      className="fixed bottom-3 left-1/2 z-20 flex max-w-[96vw] -translate-x-1/2 items-center gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-3 pt-2 shadow-2xl backdrop-blur-md sm:bottom-4 sm:gap-2.5 sm:px-4 sm:py-2.5"
+    >
+      {/* Connection quality indicator (REQ-038) — compact icon on mobile, full label on desktop */}
+      <div
+        title={qualityTitle}
+        className="flex h-11 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 text-xs font-medium"
+      >
+        <QualityIcon className={`h-4 w-4 ${qualityMeta.color}`} />
+        <span className="hidden text-[var(--text-secondary)] sm:inline">
+          {connectionQuality.peerCount === 0
+            ? 'Sẵn sàng'
+            : connectionQuality.rttMs !== null
+              ? `${connectionQuality.rttMs}ms`
+              : qualityMeta.label}
+        </span>
+      </div>
+
+      {/* Mic toggle (REQ-030) */}
+      <button
+        type="button"
+        onClick={onToggleMic}
+        title={micEnabled ? 'Tắt micro' : 'Bật micro'}
+        aria-label={micEnabled ? 'Tắt micro' : 'Bật micro'}
+        className={`flex h-11 w-11 items-center justify-center rounded-xl border transition-all duration-150 ${
+          micEnabled
+            ? 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:border-[#F97316]'
+            : 'border-red-500/40 bg-red-500/15 text-red-400 hover:bg-red-500/25'
+        }`}
+      >
+        {micEnabled ? <Mic className="h-5 w-5" /> : <MicOff className="h-5 w-5" />}
+      </button>
+
+      {/* Deafen toggle (REQ-031, REQ-121) */}
+      <button
+        type="button"
+        onClick={onToggleDeafen}
+        title={deafened ? 'Bật nghe lại (giữ micro tắt)' : 'Tắt nghe & tắt micro (Deafen)'}
+        aria-label={deafened ? 'Bật nghe lại' : 'Tắt nghe'}
+        className={`flex h-11 w-11 items-center justify-center rounded-xl border transition-all duration-150 ${
+          deafened
+            ? 'border-red-500/40 bg-red-500/15 text-red-400 hover:bg-red-500/25'
+            : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:border-[#F97316]'
+        }`}
+      >
+        {deafened ? <HeadphoneOff className="h-5 w-5" /> : <Headphones className="h-5 w-5" />}
+      </button>
+
+      {/* Camera toggle 720p@30fps (REQ-032, REQ-050, REQ-054) */}
+      <button
+        type="button"
+        onClick={onToggleCamera}
+        disabled={cameraBusy}
+        title={cameraEnabled ? 'Tắt camera' : 'Bật camera (720p)'}
+        aria-label={cameraEnabled ? 'Tắt camera' : 'Bật camera'}
+        className={`flex h-11 w-11 items-center justify-center rounded-xl border transition-all duration-150 disabled:opacity-60 ${
+          cameraEnabled
+            ? 'border-[#F97316] bg-[#F97316] text-white hover:bg-[#EA580C]'
+            : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:border-[#F97316]'
+        }`}
+      >
+        {cameraBusy ? (
+          <Loader2 className="h-5 w-5 animate-spin" />
+        ) : cameraEnabled ? (
+          <Video className="h-5 w-5" />
+        ) : (
+          <VideoOff className="h-5 w-5" />
+        )}
+      </button>
+
+      {/* Screen share toggle 720p@60fps On-Demand (REQ-033, 043, 045, 054) */}
+      <button
+        type="button"
+        onClick={onToggleScreenShare}
+        disabled={screenBusy}
+        title={screenSharing ? 'Dừng chia sẻ màn hình' : 'Chia sẻ màn hình (720p 60fps)'}
+        aria-label={screenSharing ? 'Dừng chia sẻ màn hình' : 'Chia sẻ màn hình'}
+        className={`flex h-11 w-11 items-center justify-center rounded-xl border transition-all duration-150 disabled:opacity-60 ${
+          screenSharing
+            ? 'border-[#F97316] bg-[#F97316] text-white hover:bg-[#EA580C]'
+            : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:border-[#F97316]'
+        }`}
+      >
+        {screenBusy ? (
+          <Loader2 className="h-5 w-5 animate-spin" />
+        ) : screenSharing ? (
+          <MonitorOff className="h-5 w-5" />
+        ) : (
+          <MonitorUp className="h-5 w-5" />
+        )}
+      </button>
+
+      <div className="mx-0.5 h-7 w-px bg-[var(--border-subtle)]" />
+
+      {/* Leave call button (REQ-034) */}
+      <button
+        type="button"
+        onClick={onLeave}
+        disabled={leaving}
+        title="Rời cuộc gọi"
+        aria-label="Rời cuộc gọi"
+        className="inline-flex h-11 items-center gap-2 rounded-xl bg-red-600 px-3.5 text-sm font-semibold text-white transition-colors duration-150 hover:bg-red-500 disabled:opacity-60 sm:px-4"
+      >
+        {leaving ? (
+          <Loader2 className="h-4 w-4 animate-spin" />
+        ) : (
+          <PhoneOff className="h-4 w-4" />
+        )}
+        <span className="hidden sm:inline">Rời cuộc gọi</span>
+      </button>
+    </div>
+  );
+}

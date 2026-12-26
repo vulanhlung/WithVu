@@ -1,0 +1,170 @@
+/**
+ * Media device controller for With Vu:
+ * - Audio: Opus with noise suppression, echo cancellation, and auto gain control (REQ-036)
+ * - Camera: Target 720p @ 30fps (REQ-050), OFF by default on join (REQ-051)
+ */
+
+export interface AudioAcquireResult {
+  track: MediaStreamTrack | null;
+  errorMessage: string | null;
+}
+
+export interface CameraAcquireResult {
+  track: MediaStreamTrack | null;
+  errorMessage: string | null;
+}
+
+export interface ScreenAcquireResult {
+  stream: MediaStream | null;
+  videoTrack: MediaStreamTrack | null;
+  cancelled: boolean;
+  errorMessage: string | null;
+}
+
+export function mapMediaErrorToVietnamese(
+  err: unknown,
+  kind: 'audio' | 'video' | 'screen'
+): string {
+  const name = err instanceof Error ? err.name : '';
+  const deviceLabel =
+    kind === 'audio' ? 'micro' : kind === 'video' ? 'camera' : 'chia sẻ màn hình';
+
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return `Trình duyệt chưa được cấp quyền ${deviceLabel}. Hãy cho phép quyền trong thanh địa chỉ.`;
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return `Không tìm thấy thiết bị ${deviceLabel} trên máy của bạn.`;
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return `Thiết bị ${deviceLabel} đang được ứng dụng khác sử dụng.`;
+  }
+  return `Không thể mở ${deviceLabel}. Vui lòng kiểm tra lại thiết bị.`;
+}
+
+export async function acquireMicrophoneTrack(): Promise<AudioAcquireResult> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    return {
+      track: null,
+      errorMessage: 'Trình duyệt hiện tại không hỗ trợ gọi thoại (cần chạy qua HTTPS hoặc localhost).',
+    };
+  }
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+      video: false,
+    });
+    const track = stream.getAudioTracks()[0] ?? null;
+    return { track, errorMessage: null };
+  } catch (err) {
+    return {
+      track: null,
+      errorMessage: mapMediaErrorToVietnamese(err, 'audio'),
+    };
+  }
+}
+
+export async function acquireCameraTrack(): Promise<CameraAcquireResult> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    return {
+      track: null,
+      errorMessage: 'Trình duyệt hiện tại không hỗ trợ bật camera.',
+    };
+  }
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        width: { ideal: 1280, max: 1280 },
+        height: { ideal: 720, max: 720 },
+        frameRate: { ideal: 30, max: 30 },
+        facingMode: 'user',
+      },
+    });
+    const track = stream.getVideoTracks()[0] ?? null;
+    if (track) {
+      track.contentHint = 'motion';
+    }
+    return { track, errorMessage: null };
+  } catch (err) {
+    return {
+      track: null,
+      errorMessage: mapMediaErrorToVietnamese(err, 'video'),
+    };
+  }
+}
+
+export function stopTrackSafely(track: MediaStreamTrack | null | undefined): void {
+  if (!track) return;
+  try {
+    track.stop();
+  } catch {
+    // Ignore already-stopped track errors
+  }
+}
+
+/**
+ * Acquires screen share stream targeting 720p @ 60fps per REQ-045.
+ * Works alongside an active camera track (REQ-054).
+ */
+export async function acquireScreenShareStream(): Promise<ScreenAcquireResult> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {
+    return {
+      stream: null,
+      videoTrack: null,
+      cancelled: false,
+      errorMessage: 'Trình duyệt trên thiết bị này không hỗ trợ chia sẻ màn hình.',
+    };
+  }
+
+  try {
+    const stream = await navigator.mediaDevices.getDisplayMedia({
+      video: {
+        width: { ideal: 1280, max: 1920 },
+        height: { ideal: 720, max: 1080 },
+        frameRate: { ideal: 60, max: 60 },
+      },
+      audio: false,
+    });
+
+    const videoTrack = stream.getVideoTracks()[0] ?? null;
+    if (videoTrack) {
+      videoTrack.contentHint = 'motion';
+    }
+
+    return {
+      stream,
+      videoTrack,
+      cancelled: false,
+      errorMessage: null,
+    };
+  } catch (err) {
+    const name = err instanceof Error ? err.name : '';
+    if (name === 'NotAllowedError' || name === 'AbortError') {
+      // User dismissed the screen picker dialog — treat silently as cancel
+      return {
+        stream: null,
+        videoTrack: null,
+        cancelled: true,
+        errorMessage: null,
+      };
+    }
+
+    return {
+      stream: null,
+      videoTrack: null,
+      cancelled: false,
+      errorMessage: mapMediaErrorToVietnamese(err, 'screen'),
+    };
+  }
+}
+
+export function stopStreamSafely(stream: MediaStream | null | undefined): void {
+  if (!stream) return;
+  stream.getTracks().forEach((t) => stopTrackSafely(t));
+}

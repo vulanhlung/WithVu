@@ -1,0 +1,32 @@
+name: Keep-Alive & Zero-Orphan Cleanup (0 VND)
+
+on:
+  schedule:
+    # Run every 30 minutes to sweep expired 30s slots, stranded temp rooms, orphan images,
+    # and keep Supabase Free Tier awake (prevents 7-day inactivity pause).
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+jobs:
+  maintenance:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Health Endpoint
+        run: |
+          if [ -z "${{ secrets.APP_URL }}" ]; then
+            echo "APP_URL secret is not configured yet. Skipping."
+            exit 0
+          fi
+          curl --fail --silent --show-error "${{ secrets.APP_URL }}/api/health"
+          echo ""
+
+      - name: Run Zero-Orphan Cleanup
+        run: |
+          if [ -z "${{ secrets.APP_URL }}" ] || [ -z "${{ secrets.CRON_SECRET }}" ]; then
+            echo "APP_URL or CRON_SECRET secret is not configured yet. Skipping."
+            exit 0
+          fi
+          curl --fail --silent --show-error -X POST \
+            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
+            "${{ secrets.APP_URL }}/api/cron/cleanup"
+          echo ""

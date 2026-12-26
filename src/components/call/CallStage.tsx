@@ -1,0 +1,307 @@
+'use client';
+
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { LayoutGrid, Sparkles, Monitor, Maximize, Minimize, RotateCcw } from 'lucide-react';
+import { ParticipantTile } from '@/components/call/ParticipantTile';
+import { ScreenShareStage } from '@/components/call/ScreenShareStage';
+import { RemoteAudioPlayer } from '@/components/call/RemoteAudioPlayer';
+import type { RoomParticipantSummary } from '@/types/database';
+import type { RemotePeerSnapshot } from '@/lib/webrtc/peer-manager';
+
+type LayoutMode = 'grid' | 'speaker';
+
+interface CallStageProps {
+  selfUserId: string;
+  participants: RoomParticipantSummary[];
+  micEnabled: boolean;
+  deafened: boolean;
+  cameraEnabled: boolean;
+  screenSharing: boolean;
+  localSpeaking: boolean;
+  localCameraStream: MediaStream | null;
+  localScreenStream: MediaStream | null;
+  watchingScreenUserId: string | null;
+  remotePeers: Map<string, RemotePeerSnapshot>;
+  onWatchScreen: (userId: string | null) => void;
+  onNotify: (msg: string, tone?: 'info' | 'error') => void;
+}
+
+function getGridClass(count: number): string {
+  if (count <= 1) return 'grid-cols-1 max-w-3xl';
+  if (count === 2) return 'grid-cols-1 sm:grid-cols-2 max-w-5xl';
+  if (count <= 4) return 'grid-cols-1 sm:grid-cols-2 max-w-5xl';
+  return 'grid-cols-2 lg:grid-cols-3 max-w-6xl';
+}
+
+export function CallStage({
+  selfUserId,
+  participants,
+  micEnabled,
+  deafened,
+  cameraEnabled,
+  screenSharing,
+  localSpeaking,
+  localCameraStream,
+  localScreenStream,
+  watchingScreenUserId,
+  remotePeers,
+  onWatchScreen,
+  onNotify,
+}: CallStageProps) {
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const [layoutMode, setLayoutMode] = useState<LayoutMode>('grid');
+  const [pinnedUserId, setPinnedUserId] = useState<string | null>(null);
+  const [zoomedUserId, setZoomedUserId] = useState<string | null>(null);
+  const [lastSpeakerId, setLastSpeakerId] = useState<string>(selfUserId);
+  const [stageFullscreen, setStageFullscreen] = useState(false);
+
+  // Track the most recent active speaker for Speaker Spotlight mode (REQ-057)
+  useEffect(() => {
+    if (localSpeaking) {
+      setLastSpeakerId(selfUserId);
+      return;
+    }
+    for (const p of participants) {
+      if (p.user_id !== selfUserId && remotePeers.get(p.user_id)?.flags.speaking) {
+        setLastSpeakerId(p.user_id);
+        return;
+      }
+    }
+  }, [localSpeaking, participants, remotePeers, selfUserId]);
+
+  // Clear pin/zoom if that participant left the room
+  useEffect(() => {
+    const ids = new Set(participants.map((p) => p.user_id));
+    if (pinnedUserId && !ids.has(pinnedUserId)) setPinnedUserId(null);
+    if (zoomedUserId && !ids.has(zoomedUserId)) setZoomedUserId(null);
+  }, [participants, pinnedUserId, zoomedUserId]);
+
+  useEffect(() => {
+    const onFs = () => setStageFullscreen(document.fullscreenElement === stageRef.current);
+    document.addEventListener('fullscreenchange', onFs);
+    return () => document.removeEventListener('fullscreenchange', onFs);
+  }, []);
+
+  // Build list of everyone currently sharing their screen (REQ-043: multiple sharers supported)
+  const activeSharers = useMemo(() => {
+    return participants.filter((p) => {
+      if (p.user_id === selfUserId) return screenSharing;
+      return Boolean(remotePeers.get(p.user_id)?.flags.screenSharing || p.is_screen_sharing);
+    });
+  }, [participants, remotePeers, screenSharing, selfUserId]);
+
+  const watchedPresenter = watchingScreenUserId
+    ? participants.find((p) => p.user_id === watchingScreenUserId) ?? null
+    : null;
+
+  const watchedScreenStream = useMemo(() => {
+    if (!watchingScreenUserId) return null;
+    if (watchingScreenUserId === selfUserId) return localScreenStream;
+    return remotePeers.get(watchingScreenUserId)?.screenStream ?? null;
+  }, [localScreenStream, remotePeers, selfUserId, watchingScreenUserId]);
+
+  const handleTogglePin = (userId: string) => {
+    setZoomedUserId(null);
+    setPinnedUserId((prev) => (prev === userId ? null : userId));
+  };
+
+  const handleToggleZoom = (userId: string) => {
+    setPinnedUserId(null);
+    setZoomedUserId((prev) => (prev === userId ? null : userId));
+  };
+
+  const handleToggleStageFullscreen = async () => {
+    const el = stageRef.current;
+    if (!el) return;
+    try {
+      if (document.fullscreenElement === el) {
+        await document.exitFullscreen();
+      } else {
+        await el.requestFullscreen();
+      }
+    } catch {
+      onNotify('Trình duyệt không hỗ trợ toàn màn hình lúc này.', 'error');
+    }
+  };
+
+  const renderTile = (p: RoomParticipantSummary, compact = false) => {
+    const isLocal = p.user_id === selfUserId;
+    const remote = isLocal ? null : remotePeers.get(p.user_id) ?? null;
+    const isSharer = isLocal
+      ? screenSharing
+      : Boolean(remote?.flags.screenSharing || p.is_screen_sharing);
+
+    return (
+      <ParticipantTile
+        key={p.user_id}
+        userId={p.user_id}
+        displayName={p.display_name}
+        avatarUrl={p.avatar_url}
+        isLocal={isLocal}
+        isSpeaking={isLocal ? localSpeaking : Boolean(remote?.flags.speaking)}
+        micEnabled={isLocal ? micEnabled : Boolean(remote?.flags.micEnabled)}
+        deafened={isLocal ? deafened : Boolean(remote?.flags.deafened)}
+        cameraEnabled={isLocal ? cameraEnabled : Boolean(remote?.flags.cameraEnabled)}
+        screenSharing={isSharer}
+        isWatchingThisScreen={watchingScreenUserId === p.user_id}
+        cameraStream={isLocal ? localCameraStream : (remote?.cameraStream ?? null)}
+        connectionStatus={p.connection_status}
+        isPinned={pinnedUserId === p.user_id}
+        isZoomed={zoomedUserId === p.user_id}
+        compact={compact}
+        onTogglePin={handleTogglePin}
+        onToggleZoom={handleToggleZoom}
+        onWatchScreen={(uid) =>
+          onWatchScreen(watchingScreenUserId === uid ? null : uid)
+        }
+        onNotify={onNotify}
+      />
+    );
+  };
+
+  // Determine active spotlight participant when NOT watching a screen share
+  const spotlightUserId = zoomedUserId ?? pinnedUserId ?? (layoutMode === 'speaker' ? lastSpeakerId : null);
+  const spotlightParticipant = spotlightUserId
+    ? participants.find((p) => p.user_id === spotlightUserId) ?? participants[0] ?? null
+    : null;
+  const otherParticipants = spotlightParticipant
+    ? participants.filter((p) => p.user_id !== spotlightParticipant.user_id)
+    : [];
+
+  return (
+    <div
+      ref={stageRef}
+      className="relative flex min-h-0 flex-1 flex-col bg-[var(--bg-primary)] px-3 pb-24 pt-2.5 sm:px-5 sm:pb-28"
+    >
+      {/* Persistent room-level audio playback for all remote peers */}
+      <RemoteAudioPlayer remotePeers={remotePeers} localDeafened={deafened} />
+
+      {/* Top personal layout & screen-share selector bar (REQ-040, 043, 044, 056–062) */}
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setLayoutMode('grid');
+              setPinnedUserId(null);
+              setZoomedUserId(null);
+            }}
+            className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors ${
+              layoutMode === 'grid' && !pinnedUserId && !zoomedUserId && !watchedPresenter
+                ? 'border-[#F97316] bg-[#F97316]/15 text-[#F97316]'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <LayoutGrid className="h-3.5 w-3.5" />
+            <span>Lưới</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setLayoutMode('speaker');
+              setPinnedUserId(null);
+              setZoomedUserId(null);
+              if (watchingScreenUserId) onWatchScreen(null);
+            }}
+            className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors ${
+              layoutMode === 'speaker' && !pinnedUserId && !zoomedUserId && !watchedPresenter
+                ? 'border-[#F97316] bg-[#F97316]/15 text-[#F97316]'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            <span>Người đang nói</span>
+          </button>
+
+          {(pinnedUserId || zoomedUserId) && !watchedPresenter && (
+            <button
+              type="button"
+              onClick={() => {
+                setPinnedUserId(null);
+                setZoomedUserId(null);
+              }}
+              className="inline-flex min-h-[36px] items-center gap-1 rounded-xl border border-[#F97316]/40 bg-[#F97316]/10 px-2.5 text-xs font-medium text-[#F97316]"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Bỏ ghim / phóng to</span>
+            </button>
+          )}
+        </div>
+
+        {/* Active screen shares switcher (choose 1 stream at a time) + Fullscreen */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {activeSharers.map((sharer) => {
+            const isWatching = watchingScreenUserId === sharer.user_id;
+            return (
+              <button
+                key={sharer.user_id}
+                type="button"
+                onClick={() => onWatchScreen(isWatching ? null : sharer.user_id)}
+                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition-colors ${
+                  isWatching
+                    ? 'border-[#F97316] bg-[#F97316] text-white'
+                    : 'border-[#F97316]/50 bg-[#F97316]/10 text-[#F97316] hover:bg-[#F97316]/20'
+                }`}
+              >
+                <Monitor className="h-3.5 w-3.5" />
+                <span>
+                  {isWatching
+                    ? `Đang xem: ${sharer.display_name}`
+                    : `Xem màn hình: ${sharer.display_name}`}
+                </span>
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            onClick={() => {
+              void handleToggleStageFullscreen();
+            }}
+            title={stageFullscreen ? 'Thoát toàn màn hình' : 'Toàn màn hình khu vực video'}
+            aria-label={stageFullscreen ? 'Thoát toàn màn hình' : 'Toàn màn hình'}
+            className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:border-[#F97316]/60 hover:text-[var(--text-primary)]"
+          >
+            {stageFullscreen ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}
+          </button>
+        </div>
+      </div>
+
+      {/* Mode 1: Watching Screen Share Large + Compact Camera Strip (REQ-060) */}
+      {watchedPresenter ? (
+        <div className="flex min-h-0 flex-1 flex-col gap-3">
+          <ScreenShareStage
+            presenterName={watchedPresenter.display_name}
+            isOwnScreen={watchedPresenter.user_id === selfUserId}
+            stream={watchedScreenStream}
+            onStopWatching={() => onWatchScreen(null)}
+            onNotify={onNotify}
+          />
+          <div className="flex shrink-0 items-center gap-2.5 overflow-x-auto pb-1">
+            {participants.map((p) => renderTile(p, true))}
+          </div>
+        </div>
+      ) : spotlightParticipant && (pinnedUserId || zoomedUserId || layoutMode === 'speaker') ? (
+        /* Mode 2: Pinned / Zoomed / Active Speaker Spotlight + Thumbnail Strip */
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3">
+          <div className="flex w-full max-w-5xl flex-1 items-center justify-center">
+            {renderTile(spotlightParticipant, false)}
+          </div>
+          {otherParticipants.length > 0 && (
+            <div className="flex w-full shrink-0 items-center justify-start gap-2.5 overflow-x-auto pb-1 sm:justify-center">
+              {otherParticipants.map((p) => renderTile(p, true))}
+            </div>
+          )}
+        </div>
+      ) : (
+        /* Mode 3: Default Adaptive 1-6 Grid (REQ-056, REQ-061) */
+        <div className="flex flex-1 items-center justify-center overflow-y-auto">
+          <div className={`grid w-full gap-3 sm:gap-4 ${getGridClass(participants.length)}`}>
+            {participants.map((p) => renderTile(p, false))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
