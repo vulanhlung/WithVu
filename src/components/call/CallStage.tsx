@@ -22,7 +22,9 @@ interface CallStageProps {
   localScreenStream: MediaStream | null;
   watchingScreenUserId: string | null;
   remotePeers: Map<string, RemotePeerSnapshot>;
+  hasTurn: boolean;
   onWatchScreen: (userId: string | null) => void;
+  onReconnectPeer: (userId: string) => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
 
@@ -45,7 +47,9 @@ export function CallStage({
   localScreenStream,
   watchingScreenUserId,
   remotePeers,
+  hasTurn,
   onWatchScreen,
+  onReconnectPeer,
   onNotify,
 }: CallStageProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -146,6 +150,9 @@ export function CallStage({
         isWatchingThisScreen={watchingScreenUserId === p.user_id}
         cameraStream={isLocal ? localCameraStream : (remote?.cameraStream ?? null)}
         connectionStatus={p.connection_status}
+        webrtcState={remote?.connectionState}
+        iceState={remote?.iceConnectionState}
+        hasTurn={hasTurn}
         isPinned={pinnedUserId === p.user_id}
         isZoomed={zoomedUserId === p.user_id}
         compact={compact}
@@ -154,6 +161,7 @@ export function CallStage({
         onWatchScreen={(uid) =>
           onWatchScreen(watchingScreenUserId === uid ? null : uid)
         }
+        onReconnectPeer={onReconnectPeer}
         onNotify={onNotify}
       />
     );

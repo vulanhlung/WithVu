@@ -11,6 +11,7 @@ import {
   Minimize2,
   PictureInPicture2,
   Monitor,
+  RefreshCw,
 } from 'lucide-react';
 import { Avatar } from '@/components/ui/Avatar';
 import type { ConnectionStatus } from '@/types/database';
@@ -28,12 +29,16 @@ interface ParticipantTileProps {
   isWatchingThisScreen: boolean;
   cameraStream: MediaStream | null;
   connectionStatus: ConnectionStatus;
+  webrtcState?: RTCPeerConnectionState;
+  iceState?: RTCIceConnectionState;
+  hasTurn?: boolean;
   isPinned: boolean;
   isZoomed: boolean;
   compact?: boolean;
   onTogglePin: (userId: string) => void;
   onToggleZoom: (userId: string) => void;
   onWatchScreen: (userId: string) => void;
+  onReconnectPeer?: (userId: string) => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
 
@@ -50,12 +55,16 @@ export function ParticipantTile({
   isWatchingThisScreen,
   cameraStream,
   connectionStatus,
+  webrtcState,
+  iceState,
+  hasTurn = false,
   isPinned,
   isZoomed,
   compact = false,
   onTogglePin,
   onToggleZoom,
   onWatchScreen,
+  onReconnectPeer,
   onNotify,
 }: ParticipantTileProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -110,7 +119,7 @@ export function ParticipantTile({
           ref={videoRef}
           autoPlay
           playsInline
-          muted={isLocal}
+          muted
           className={`h-full w-full object-cover ${isLocal ? '-scale-x-100' : ''}`}
         />
       ) : (
@@ -193,6 +202,29 @@ export function ParticipantTile({
           </span>
         </div>
       )}
+
+      {/* WebRTC ICE/NAT failure helper with 1-click reconnect */}
+      {!isLocal &&
+        connectionStatus !== 'reconnecting' &&
+        (iceState === 'failed' || webrtcState === 'failed') && (
+          <div className="absolute inset-x-2 top-11 z-10 flex flex-col items-center gap-1.5 rounded-xl border border-amber-500/40 bg-black/80 px-3 py-2 text-center backdrop-blur-sm">
+            <span className="text-[11px] font-medium text-amber-300">
+              {hasTurn
+                ? 'Đường truyền bị gián đoạn'
+                : 'Mạng chặn kết nối P2P trực tiếp (NAT/4G)'}
+            </span>
+            {onReconnectPeer && (
+              <button
+                type="button"
+                onClick={() => onReconnectPeer(userId)}
+                className="inline-flex items-center gap-1 rounded-lg bg-[#F97316] px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-[#EA580C]"
+              >
+                <RefreshCw className="h-3 w-3" />
+                <span>Kết nối lại</span>
+              </button>
+            )}
+          </div>
+        )}
 
       {/* Bottom overlay: Name + Mic/Deafen badges */}
       <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between gap-2">

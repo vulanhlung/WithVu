@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import { soundEffects } from '@/lib/sound/sound-effects';
 import { AudioLevelDetector } from '@/lib/webrtc/audio-level';
+import { fetchDynamicIceConfig } from '@/lib/webrtc/ice-config';
 import {
   acquireCameraTrack,
   acquireMicrophoneTrack,
@@ -50,6 +51,7 @@ export function useRoomCall({
   );
   const [connectionQuality, setConnectionQuality] =
     useState<ConnectionQualitySnapshot>(IDLE_QUALITY);
+  const [hasTurn, setHasTurn] = useState(false);
   const [cameraBusy, setCameraBusy] = useState(false);
   const [screenBusy, setScreenBusy] = useState(false);
 
@@ -78,7 +80,7 @@ export function useRoomCall({
     }).catch(() => {});
   }, []);
 
-  // Main lifecycle: connect WebRTC + acquire default microphone when entering a room
+  // Main lifecycle: connect WebRTC + load ICE/TURN + acquire microphone in parallel
   useEffect(() => {
     if (!roomId) {
       setMicEnabled(false);
@@ -144,6 +146,36 @@ export function useRoomCall({
 
     peerManagerRef.current = manager;
 
+    // Start fetching ICE/TURN config and microphone permission immediately in parallel
+    const iceConfigPromise = fetchDynamicIceConfig();
+    const micPromise = acquireMicrophoneTrack();
+
+    void micPromise.then(({ track, errorMessage }) => {
+      if (cancelled) {
+        stopTrackSafely(track);
+        return;
+      }
+
+      if (track) {
+        audioTrackRef.current = track;
+        track.enabled = !deafenedRef.current;
+        setMicEnabled(!deafenedRef.current);
+        manager.setLocalAudioTrack(track);
+        manager.updateLocalFlags({ micEnabled: !deafenedRef.current });
+
+        detector.start(track, (speaking) => {
+          if (cancelled) return;
+          setLocalSpeaking(speaking);
+          manager.broadcastSpeaking(speaking);
+        });
+      } else {
+        setMicEnabled(false);
+        if (errorMessage) {
+          notifyRef.current(errorMessage, 'error');
+        }
+      }
+    });
+
     signalChannel
       .on('broadcast', { event: 'signal' }, ({ payload }) => {
         void manager.handleSignal(payload);
@@ -152,34 +184,21 @@ export function useRoomCall({
         if (cancelled || status !== 'SUBSCRIBED') return;
 
         soundEffects.playJoinRoom(false);
-        const { track, errorMessage } = await acquireMicrophoneTrack();
 
-        if (cancelled) {
-          stopTrackSafely(track);
-          return;
-        }
+        const { rtcConfig, hasTurn: turnAvailable } = await iceConfigPromise;
+        if (cancelled) return;
 
-        if (track) {
-          audioTrackRef.current = track;
-          track.enabled = true;
-          setMicEnabled(true);
-          manager.setLocalAudioTrack(track);
-          manager.updateLocalFlags({ micEnabled: true });
+        manager.setRtcConfiguration(rtcConfig);
+        setHasTurn(turnAvailable);
 
-          detector.start(track, (speaking) => {
-            if (cancelled) return;
-            setLocalSpeaking(speaking);
-            manager.broadcastSpeaking(speaking);
-          });
-        } else {
-          setMicEnabled(false);
-          if (errorMessage) {
-            notifyRef.current(errorMessage, 'error');
-          }
-        }
+        // Give mic up to 600ms to finish if already permitted (1-pass SDP),
+        // without blocking signaling if user is still looking at the permission dialog.
+        await Promise.race([
+          micPromise,
+          new Promise<void>((resolve) => window.setTimeout(resolve, 600)),
+        ]);
 
-        // Only mark PeerManager ready AFTER channel is SUBSCRIBED & mic is acquired
-        // so the very first SDP Offer always carries live audio and is never dropped!
+        if (cancelled) return;
         manager.markReady(participantIdsRef.current);
       });
 
@@ -401,7 +420,7 @@ export function useRoomCall({
     }
   }, [roomId, screenBusy, screenSharing, stopLocalScreenShare, syncServerScreenFlag]);
 
-  // REQ-040 & REQ-044: each viewer watches at most 1 screen stream at a time, with 1 retry if stream takes >1.5s
+  // REQ-040 & REQ-044: each viewer watches at most 1 screen stream at a time, with retry if stream takes >1.5s
   const watchScreen = useCallback(
     (targetUserId: string | null) => {
       const prev = watchingRef.current;
@@ -426,6 +445,11 @@ export function useRoomCall({
     [selfUserId]
   );
 
+  const reconnectPeer = useCallback((targetUserId: string) => {
+    peerManagerRef.current?.reconnectPeer(targetUserId);
+    notifyRef.current('Đang thử kết nối lại đường truyền P2P...');
+  }, []);
+
   return {
     micEnabled,
     deafened,
@@ -439,10 +463,12 @@ export function useRoomCall({
     watchingScreenUserId,
     remotePeers,
     connectionQuality,
+    hasTurn,
     toggleMic,
     toggleDeafen,
     toggleCamera,
     toggleScreenShare,
     watchScreen,
+    reconnectPeer,
   };
 }

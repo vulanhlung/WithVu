@@ -18,13 +18,17 @@ export interface RemotePeerSnapshot {
   screenStream: MediaStream | null;
   flags: PeerMediaFlags;
   connectionState: RTCPeerConnectionState;
+  iceConnectionState: RTCIceConnectionState;
 }
 
 interface SignalEnvelope {
   from: string;
   to?: string;
+  sessionId?: string;
+  forceReset?: boolean;
   type:
     | 'peer-hello'
+    | 'peer-hello-ack'
     | 'peer-bye'
     | 'description'
     | 'ice-candidate'
@@ -42,6 +46,7 @@ interface SignalEnvelope {
 
 interface PeerEntry {
   userId: string;
+  remoteSessionId: string | null;
   pc: RTCPeerConnection;
   audioSender: RTCRtpSender | null;
   cameraSender: RTCRtpSender | null;
@@ -55,7 +60,11 @@ interface PeerEntry {
   makingOffer: boolean;
   ignoreOffer: boolean;
   isSettingRemoteAnswerPending: boolean;
+  renegotiateAfterStable: boolean;
+  pendingIceCandidates: RTCIceCandidateInit[];
+  signalQueue: Promise<void>;
   iceRestartTimer: number | null;
+  syncedOnConnect: boolean;
 }
 
 const DEFAULT_FLAGS: PeerMediaFlags = {
@@ -68,26 +77,40 @@ const DEFAULT_FLAGS: PeerMediaFlags = {
   screenStreamId: null,
 };
 
+function createSessionId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 /**
- * WebRTC P2P Mesh manager using MDN Perfect Negotiation over Supabase Realtime Broadcast.
+ * WebRTC P2P Mesh manager using deterministic initial handshake + MDN Perfect Negotiation
+ * over Supabase Realtime Broadcast.
+ *
  * Key guarantees:
- * 1. Never creates PeerConnections or sends SDP before `markReady()` (after channel is SUBSCRIBED
- *    and initial microphone acquisition has finished), preventing dropped initial SDP offers.
- * 2. Uses explicit `pc.addTrack(track, taggedStream)` so every audio, camera, and screen share
- *    track always negotiates cleanly with `sendrecv` direction and guaranteed `ontrack` delivery.
- * 3. On-Demand Screen Share adds/removes the 720p@60fps track per watching peer only.
+ * 1. Unique `sessionId` + `peer-hello` / `peer-hello-ack` handshake ensures neither peer sends
+ *    an initial SDP Offer into an unsubscribed channel (eliminates join-time offer deadlock).
+ * 2. Per-peer serialized `signalQueue` + `pendingIceCandidates` buffer ensures early ICE
+ *    candidates arriving before `setRemoteDescription` are never dropped over high-latency ISPs.
+ * 3. Deterministic initial offerer (`selfId > remoteId`) prevents initial glare while full
+ *    Perfect Negotiation + `renegotiateAfterStable` handles mid-call camera/screen toggles.
+ * 4. On-Demand Screen Share adds/removes the 720p@60fps track per watching peer only.
  */
 export class PeerManager {
   private readonly selfId: string;
+  private readonly sessionId: string;
   private readonly channel: RealtimeChannel;
   private readonly onPeersChange: (peers: Map<string, RemotePeerSnapshot>) => void;
   private readonly onPeerConnectedEvent?: (userId: string) => void;
   private readonly onPeerDisconnectedEvent?: (userId: string) => void;
 
+  private rtcConfig: RTCConfiguration;
   private readonly peers = new Map<string, PeerEntry>();
   private readonly screenWatchers = new Set<string>();
   private ready = false;
-  private pendingParticipantIds: string[] = [];
+  private knownParticipantIds = new Set<string>();
+  private handshakeTimer: number | null = null;
 
   private localAudioStream: MediaStream | null = null;
   private localAudioTrack: MediaStreamTrack | null = null;
@@ -102,28 +125,59 @@ export class PeerManager {
     selfId: string;
     channel: RealtimeChannel;
     initialFlags: PeerMediaFlags;
+    rtcConfig?: RTCConfiguration;
     onPeersChange: (peers: Map<string, RemotePeerSnapshot>) => void;
     onPeerConnectedEvent?: (userId: string) => void;
     onPeerDisconnectedEvent?: (userId: string) => void;
   }) {
     this.selfId = options.selfId;
+    this.sessionId = createSessionId();
     this.channel = options.channel;
     this.localFlags = { ...options.initialFlags };
+    this.rtcConfig = options.rtcConfig ?? getRtcConfiguration();
     this.onPeersChange = options.onPeersChange;
     this.onPeerConnectedEvent = options.onPeerConnectedEvent;
     this.onPeerDisconnectedEvent = options.onPeerDisconnectedEvent;
   }
 
-  /** Must be called ONLY after Realtime channel is SUBSCRIBED and initial mic check finished. */
-  markReady(participantIds: string[]): void {
-    if (this.destroyed) return;
-    this.ready = true;
-    this.pendingParticipantIds = participantIds;
-    this.syncParticipantIds(participantIds);
-    this.announceJoin();
+  setRtcConfiguration(config: RTCConfiguration): void {
+    this.rtcConfig = config;
   }
 
-  private sendSignal(envelope: Omit<SignalEnvelope, 'from'>): void {
+  /** Must be called ONLY after Realtime channel is SUBSCRIBED. */
+  markReady(participantIds: string[]): void {
+    if (this.destroyed || this.ready) return;
+    this.ready = true;
+    this.syncParticipantIds(participantIds);
+    this.announceJoin();
+    this.startHandshakeLoop();
+  }
+
+  private startHandshakeLoop(): void {
+    if (this.handshakeTimer !== null || typeof window === 'undefined') return;
+    // Periodically nudge any room participant whose peer handshake hasn't completed yet
+    this.handshakeTimer = window.setInterval(() => {
+      if (this.destroyed || !this.ready) return;
+      for (const remoteId of this.knownParticipantIds) {
+        const entry = this.peers.get(remoteId);
+        if (!entry) {
+          this.sendSignal({
+            to: remoteId,
+            type: 'peer-hello',
+            flags: this.localFlags,
+          });
+        } else if (
+          !entry.pc.remoteDescription &&
+          entry.pc.signalingState === 'stable' &&
+          this.selfId > remoteId
+        ) {
+          void this.triggerOffer(entry);
+        }
+      }
+    }, 2500);
+  }
+
+  private sendSignal(envelope: Omit<SignalEnvelope, 'from' | 'sessionId'>): void {
     if (this.destroyed || !this.ready) return;
     void this.channel.send({
       type: 'broadcast',
@@ -131,15 +185,24 @@ export class PeerManager {
       payload: {
         ...envelope,
         from: this.selfId,
+        sessionId: this.sessionId,
       },
     });
   }
 
-  announceJoin(): void {
+  announceJoin(targetUserId?: string, forceReset = false): void {
     this.sendSignal({
+      ...(targetUserId ? { to: targetUserId } : {}),
       type: 'peer-hello',
       flags: this.localFlags,
+      ...(forceReset ? { forceReset: true } : {}),
     });
+  }
+
+  reconnectPeer(targetUserId: string): void {
+    if (this.destroyed || !this.ready || targetUserId === this.selfId) return;
+    this.removePeer(targetUserId, false);
+    this.announceJoin(targetUserId, true);
   }
 
   setLocalAudioTrack(track: MediaStreamTrack | null): void {
@@ -187,7 +250,6 @@ export class PeerManager {
 
   requestWatchScreen(targetUserId: string): void {
     if (!this.ready || targetUserId === this.selfId) return;
-    this.ensurePeer(targetUserId, false);
     this.sendSignal({
       to: targetUserId,
       type: 'screen-watch-request',
@@ -229,10 +291,9 @@ export class PeerManager {
   }
 
   syncParticipantIds(remoteUserIds: string[]): void {
-    this.pendingParticipantIds = remoteUserIds;
-    if (!this.ready) return;
-
     const activeSet = new Set(remoteUserIds.filter((id) => id !== this.selfId));
+    this.knownParticipantIds = activeSet;
+    if (!this.ready) return;
 
     for (const existingId of Array.from(this.peers.keys())) {
       if (!activeSet.has(existingId)) {
@@ -240,9 +301,10 @@ export class PeerManager {
       }
     }
 
+    // Say hello to any newly seen participant without sending a premature SDP offer
     for (const remoteId of activeSet) {
       if (!this.peers.has(remoteId)) {
-        this.ensurePeer(remoteId, false);
+        this.announceJoin(remoteId);
       }
     }
   }
@@ -253,32 +315,53 @@ export class PeerManager {
     if (!msg.from || msg.from === this.selfId) return;
     if (msg.to && msg.to !== this.selfId) return;
 
-    if (msg.type === 'peer-hello') {
-      const isNew = !this.peers.has(msg.from);
-      const entry = this.ensurePeer(msg.from, isNew);
-      if (msg.flags) {
-        this.applyRemoteFlags(entry, msg.flags);
-      }
-      this.sendSignal({
-        to: msg.from,
-        type: 'media-state',
-        flags: this.localFlags,
-      });
-      // If we are impolite and connection hasn't negotiated yet, kick off an offer cleanly
-      if (this.selfId > msg.from && entry.pc.signalingState === 'stable' && !entry.pc.remoteDescription) {
-        void this.triggerOffer(entry);
-      }
-      return;
-    }
-
     if (msg.type === 'peer-bye') {
       this.removePeer(msg.from, true);
       return;
     }
 
-    if (msg.type === 'media-state') {
-      const entry = this.ensurePeer(msg.from, false);
+    if (msg.type === 'peer-hello' || msg.type === 'peer-hello-ack') {
+      const existing = this.peers.get(msg.from);
+      const isNewSession =
+        Boolean(existing) &&
+        (Boolean(msg.forceReset) ||
+          (Boolean(msg.sessionId) && existing!.remoteSessionId !== msg.sessionId) ||
+          existing!.pc.connectionState === 'failed' ||
+          existing!.pc.iceConnectionState === 'failed' ||
+          (existing!.pc.signalingState !== 'stable' && !existing!.pc.remoteDescription));
+
+      if (isNewSession) {
+        this.removePeer(msg.from, false);
+      }
+
+      const isBrandNew = !this.peers.has(msg.from);
+      const entry = this.ensurePeer(msg.from, msg.sessionId ?? null, isBrandNew);
       if (msg.flags) {
+        this.applyRemoteFlags(entry, msg.flags);
+      }
+
+      if (msg.type === 'peer-hello') {
+        this.sendSignal({
+          to: msg.from,
+          type: 'peer-hello-ack',
+          flags: this.localFlags,
+        });
+      }
+
+      // Deterministic initial offerer (impolite peer) kicks off negotiation once both sides are live
+      if (
+        this.selfId > msg.from &&
+        !entry.pc.remoteDescription &&
+        entry.pc.signalingState === 'stable'
+      ) {
+        void this.triggerOffer(entry);
+      }
+      return;
+    }
+
+    if (msg.type === 'media-state') {
+      const entry = this.peers.get(msg.from);
+      if (entry && msg.flags) {
         this.applyRemoteFlags(entry, msg.flags);
       }
       return;
@@ -295,7 +378,7 @@ export class PeerManager {
 
     if (msg.type === 'screen-watch-request') {
       this.screenWatchers.add(msg.from);
-      const entry = this.ensurePeer(msg.from, false);
+      const entry = this.ensurePeer(msg.from, msg.sessionId ?? null, false);
       if (this.localScreenStream && this.localScreenTrack) {
         this.sendSignal({
           to: msg.from,
@@ -308,8 +391,8 @@ export class PeerManager {
     }
 
     if (msg.type === 'screen-watch-ack') {
-      const entry = this.ensurePeer(msg.from, false);
-      if (msg.screenStreamId) {
+      const entry = this.peers.get(msg.from);
+      if (entry && msg.screenStreamId) {
         entry.expectedScreenStreamId = msg.screenStreamId;
       }
       return;
@@ -324,7 +407,34 @@ export class PeerManager {
       return;
     }
 
-    const entry = this.ensurePeer(msg.from, false);
+    // For SDP / ICE signals: handle session rotation if a fresh offer arrived before peer-hello
+    const existingForMedia = this.peers.get(msg.from);
+    if (
+      existingForMedia &&
+      msg.sessionId &&
+      existingForMedia.remoteSessionId &&
+      existingForMedia.remoteSessionId !== msg.sessionId
+    ) {
+      if (msg.type === 'description' && msg.description?.type === 'offer') {
+        this.removePeer(msg.from, false);
+      } else {
+        // Ignore stale ICE candidates or answers from an old peer session
+        return;
+      }
+    }
+
+    const entry = this.ensurePeer(msg.from, msg.sessionId ?? null, false);
+
+    // Serialize all SDP and ICE operations per peer so setRemoteDescription & addIceCandidate never race
+    entry.signalQueue = entry.signalQueue
+      .then(async () => {
+        if (this.destroyed || this.peers.get(msg.from) !== entry) return;
+        await this.processMediaSignal(entry, msg);
+      })
+      .catch(() => {});
+  }
+
+  private async processMediaSignal(entry: PeerEntry, msg: SignalEnvelope): Promise<void> {
     const polite = this.selfId < msg.from;
 
     if (msg.type === 'description' && msg.description) {
@@ -338,9 +448,18 @@ export class PeerManager {
         entry.ignoreOffer = !polite && offerCollision;
         if (entry.ignoreOffer) return;
 
+        if (offerCollision && entry.pc.signalingState === 'have-local-offer') {
+          // Explicit rollback for full cross-browser Perfect Negotiation compatibility
+          await entry.pc.setLocalDescription({ type: 'rollback' });
+          entry.renegotiateAfterStable = true;
+        }
+
         entry.isSettingRemoteAnswerPending = description.type === 'answer';
         await entry.pc.setRemoteDescription(description);
         entry.isSettingRemoteAnswerPending = false;
+
+        // Flush any ICE candidates that arrived while remoteDescription was null/pending
+        await this.flushPendingIceCandidates(entry);
 
         if (description.type === 'offer') {
           await entry.pc.setLocalDescription();
@@ -352,6 +471,14 @@ export class PeerManager {
             });
           }
         }
+
+        if (
+          entry.pc.signalingState === 'stable' &&
+          (entry.renegotiateAfterStable || this.hasUnnegotiatedTracks(entry))
+        ) {
+          entry.renegotiateAfterStable = false;
+          void this.triggerOffer(entry);
+        }
       } catch {
         entry.isSettingRemoteAnswerPending = false;
       }
@@ -359,10 +486,37 @@ export class PeerManager {
     }
 
     if (msg.type === 'ice-candidate' && msg.candidate) {
+      if (entry.ignoreOffer) return;
+      if (!entry.pc.remoteDescription || entry.isSettingRemoteAnswerPending) {
+        entry.pendingIceCandidates.push(msg.candidate);
+        return;
+      }
       try {
         await entry.pc.addIceCandidate(msg.candidate);
       } catch {
         // Ignore stale candidates
+      }
+    }
+  }
+
+  private hasUnnegotiatedTracks(entry: PeerEntry): boolean {
+    try {
+      return entry.pc
+        .getTransceivers()
+        .some((t) => Boolean(t.sender.track) && (t.mid === null || t.currentDirection === 'recvonly'));
+    } catch {
+      return false;
+    }
+  }
+
+  private async flushPendingIceCandidates(entry: PeerEntry): Promise<void> {
+    if (entry.pendingIceCandidates.length === 0) return;
+    const queued = entry.pendingIceCandidates.splice(0, entry.pendingIceCandidates.length);
+    for (const candidate of queued) {
+      try {
+        await entry.pc.addIceCandidate(candidate);
+      } catch {
+        // Ignore invalid/stale queued candidates
       }
     }
   }
@@ -373,9 +527,14 @@ export class PeerManager {
 
   destroy(): void {
     if (this.destroyed) return;
+    if (this.handshakeTimer !== null) {
+      window.clearInterval(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
     this.sendSignal({ type: 'peer-bye' });
     this.destroyed = true;
     this.ready = false;
+    this.knownParticipantIds.clear();
     this.screenWatchers.clear();
 
     for (const userId of Array.from(this.peers.keys())) {
@@ -388,6 +547,10 @@ export class PeerManager {
     if (flags.cameraStreamId) {
       entry.expectedCameraStreamId = flags.cameraStreamId;
     }
+    if (flags.cameraEnabled === false) {
+      entry.cameraStream = null;
+      entry.expectedCameraStreamId = null;
+    }
     if (flags.screenStreamId) {
       entry.expectedScreenStreamId = flags.screenStreamId;
     }
@@ -398,11 +561,21 @@ export class PeerManager {
     this.emitSnapshots();
   }
 
-  private async triggerOffer(entry: PeerEntry): Promise<void> {
-    if (this.destroyed || entry.makingOffer) return;
+  private async triggerOffer(entry: PeerEntry, options?: { iceRestart?: boolean }): Promise<void> {
+    if (this.destroyed || this.peers.get(entry.userId) !== entry) return;
+    if (entry.makingOffer || entry.pc.signalingState !== 'stable') {
+      entry.renegotiateAfterStable = true;
+      return;
+    }
+
     try {
       entry.makingOffer = true;
-      await entry.pc.setLocalDescription();
+      if (options?.iceRestart) {
+        const offer = await entry.pc.createOffer({ iceRestart: true });
+        await entry.pc.setLocalDescription(offer);
+      } else {
+        await entry.pc.setLocalDescription();
+      }
       if (entry.pc.localDescription) {
         this.sendSignal({
           to: entry.userId,
@@ -417,13 +590,23 @@ export class PeerManager {
     }
   }
 
-  private ensurePeer(remoteUserId: string, notifyJoin: boolean): PeerEntry {
+  private ensurePeer(
+    remoteUserId: string,
+    remoteSessionId: string | null,
+    notifyJoin: boolean
+  ): PeerEntry {
     const existing = this.peers.get(remoteUserId);
-    if (existing) return existing;
+    if (existing) {
+      if (remoteSessionId && !existing.remoteSessionId) {
+        existing.remoteSessionId = remoteSessionId;
+      }
+      return existing;
+    }
 
-    const pc = new RTCPeerConnection(getRtcConfiguration());
+    const pc = new RTCPeerConnection(this.rtcConfig);
     const entry: PeerEntry = {
       userId: remoteUserId,
+      remoteSessionId,
       pc,
       audioSender: null,
       cameraSender: null,
@@ -437,12 +620,21 @@ export class PeerManager {
       makingOffer: false,
       ignoreOffer: false,
       isSettingRemoteAnswerPending: false,
+      renegotiateAfterStable: false,
+      pendingIceCandidates: [],
+      signalQueue: Promise.resolve(),
       iceRestartTimer: null,
+      syncedOnConnect: false,
     };
 
     this.peers.set(remoteUserId, entry);
 
     pc.onnegotiationneeded = () => {
+      // Before initial handshake completes, only the impolite peer (selfId > remoteId) sends the initial Offer.
+      // Once remoteDescription is set, either peer can initiate mid-call renegotiations freely.
+      if (!pc.remoteDescription && this.selfId < remoteUserId) {
+        return;
+      }
       void this.triggerOffer(entry);
     };
 
@@ -474,7 +666,6 @@ export class PeerManager {
         const isCameraById = Boolean(
           streamId && entry.expectedCameraStreamId && streamId === entry.expectedCameraStreamId
         );
-        // Fallback when streamId hasn't arrived yet: if screenSharing is active and camera isn't (or camera already exists)
         const isScreenFallback =
           !isCameraById &&
           entry.flags.screenSharing &&
@@ -493,6 +684,9 @@ export class PeerManager {
           };
         } else {
           entry.cameraStream = new MediaStream([track]);
+          if (!entry.flags.cameraEnabled) {
+            entry.flags = { ...entry.flags, cameraEnabled: true };
+          }
           track.onunmute = () => {
             entry.cameraStream = new MediaStream([track]);
             this.emitSnapshots();
@@ -508,7 +702,7 @@ export class PeerManager {
     };
 
     pc.oniceconnectionstatechange = () => {
-      if (this.destroyed) return;
+      if (this.destroyed || this.peers.get(remoteUserId) !== entry) return;
       const state = pc.iceConnectionState;
 
       if (state === 'connected' || state === 'completed') {
@@ -516,36 +710,57 @@ export class PeerManager {
           window.clearTimeout(entry.iceRestartTimer);
           entry.iceRestartTimer = null;
         }
+        if (!entry.syncedOnConnect) {
+          entry.syncedOnConnect = true;
+          this.sendSignal({
+            to: remoteUserId,
+            type: 'media-state',
+            flags: this.localFlags,
+          });
+        }
       } else if (state === 'failed') {
-        pc.restartIce();
+        if (this.selfId > remoteUserId) {
+          void this.triggerOffer(entry, { iceRestart: true });
+        }
       } else if (state === 'disconnected') {
         if (entry.iceRestartTimer === null) {
           entry.iceRestartTimer = window.setTimeout(() => {
             entry.iceRestartTimer = null;
             if (
               !this.destroyed &&
-              (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed')
+              this.peers.get(remoteUserId) === entry &&
+              (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') &&
+              this.selfId > remoteUserId
             ) {
-              pc.restartIce();
+              void this.triggerOffer(entry, { iceRestart: true });
             }
-          }, 2500);
+          }, 3000);
         }
       }
       this.emitSnapshots();
     };
 
     pc.onconnectionstatechange = () => {
+      if (this.destroyed || this.peers.get(remoteUserId) !== entry) return;
+      if (pc.connectionState === 'connected' && !entry.syncedOnConnect) {
+        entry.syncedOnConnect = true;
+        this.sendSignal({
+          to: remoteUserId,
+          type: 'media-state',
+          flags: this.localFlags,
+        });
+      }
       this.emitSnapshots();
     };
 
-    // Attach our active local tracks immediately via addTrack (guarantees sendrecv negotiation!)
+    // Attach active local tracks immediately via addTrack
     void this.syncAudioSender(entry);
     void this.syncCameraSender(entry);
     void this.syncScreenSender(entry);
 
-    // If we have NO local tracks yet (e.g. mic permission denied), add a recvonly audio transceiver
-    // so we can still receive remote peers' voices cleanly.
-    if (!this.localAudioTrack && this.selfId > remoteUserId) {
+    // If we are the initial offerer and have NO local tracks yet (e.g. mic denied),
+    // add a recvonly audio transceiver so the initial SDP offer still negotiates cleanly.
+    if (!this.localAudioTrack && !this.localCameraTrack && this.selfId > remoteUserId) {
       pc.addTransceiver('audio', { direction: 'recvonly' });
     }
 
@@ -681,6 +896,7 @@ export class PeerManager {
         screenStream: entry.screenStream,
         flags: { ...entry.flags },
         connectionState: entry.pc.connectionState,
+        iceConnectionState: entry.pc.iceConnectionState,
       });
     }
     this.onPeersChange(map);

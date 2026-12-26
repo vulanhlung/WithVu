@@ -1,15 +1,27 @@
 /**
  * ICE Server configuration for 0-cost WebRTC P2P Mesh:
- * - Public Google STUN servers handle direct P2P NAT traversal for 90%+ of broadband links.
- * - Optional free TURN credentials (e.g. OpenRelay / Metered Free) can be provided via env vars
- *   for strict symmetric NATs / 4G mobile networks.
+ * - Public Google + Cloudflare STUN servers handle direct P2P NAT traversal.
+ * - Optional free TURN credentials (Metered.ca Free 20GB/mo or custom TURN) are loaded
+ *   from `/api/webrtc/ice-servers` so symmetric NATs / 4G mobile networks connect reliably.
  */
-export function getRtcConfiguration(): RTCConfiguration {
-  const iceServers: RTCIceServer[] = [
+export function getDefaultStunServers(): RTCIceServer[] {
+  return [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
   ];
+}
+
+export function getRtcConfiguration(customIceServers?: RTCIceServer[]): RTCConfiguration {
+  if (customIceServers && customIceServers.length > 0) {
+    return {
+      iceServers: customIceServers,
+      iceCandidatePoolSize: 4,
+    };
+  }
+
+  const iceServers: RTCIceServer[] = [...getDefaultStunServers()];
 
   const turnUrl = process.env.NEXT_PUBLIC_TURN_URL?.trim();
   const turnUsername = process.env.NEXT_PUBLIC_TURN_USERNAME?.trim();
@@ -17,7 +29,10 @@ export function getRtcConfiguration(): RTCConfiguration {
 
   if (turnUrl) {
     iceServers.push({
-      urls: turnUrl.split(',').map((u) => u.trim()).filter(Boolean),
+      urls: turnUrl
+        .split(',')
+        .map((u) => u.trim())
+        .filter(Boolean),
       ...(turnUsername ? { username: turnUsername } : {}),
       ...(turnCredential ? { credential: turnCredential } : {}),
     });
@@ -27,4 +42,49 @@ export function getRtcConfiguration(): RTCConfiguration {
     iceServers,
     iceCandidatePoolSize: 4,
   };
+}
+
+export async function fetchDynamicIceConfig(): Promise<{
+  rtcConfig: RTCConfiguration;
+  hasTurn: boolean;
+}> {
+  const fallbackConfig = getRtcConfiguration();
+  const fallbackHasTurn = (fallbackConfig.iceServers ?? []).some((server) => {
+    const list = Array.isArray(server.urls) ? server.urls : [server.urls];
+    return list.some((u) => typeof u === 'string' && /^turns?:/i.test(u));
+  });
+
+  if (typeof window === 'undefined') {
+    return { rtcConfig: fallbackConfig, hasTurn: fallbackHasTurn };
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 2500);
+    const res = await fetch('/api/webrtc/ice-servers', {
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    window.clearTimeout(timer);
+
+    if (!res.ok) {
+      return { rtcConfig: fallbackConfig, hasTurn: fallbackHasTurn };
+    }
+
+    const data = (await res.json()) as {
+      iceServers?: RTCIceServer[];
+      hasTurn?: boolean;
+    };
+
+    if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+      return {
+        rtcConfig: getRtcConfiguration(data.iceServers),
+        hasTurn: Boolean(data.hasTurn),
+      };
+    }
+  } catch {
+    // Fall back to default STUN config immediately
+  }
+
+  return { rtcConfig: fallbackConfig, hasTurn: fallbackHasTurn };
 }

@@ -730,7 +730,9 @@ export function WorkspaceShell({
               localScreenStream={call.localScreenStream}
               watchingScreenUserId={call.watchingScreenUserId}
               remotePeers={call.remotePeers}
+              hasTurn={call.hasTurn}
               onWatchScreen={call.watchScreen}
+              onReconnectPeer={call.reconnectPeer}
               onNotify={showToast}
             />
 
