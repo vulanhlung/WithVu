@@ -731,6 +731,10 @@ export function WorkspaceShell({
               watchingScreenUserId={call.watchingScreenUserId}
               remotePeers={call.remotePeers}
               hasTurn={call.hasTurn}
+              screenSharePreset={call.screenSharePreset}
+              onChangeScreenPreset={(preset) => {
+                void call.setScreenSharePreset(preset);
+              }}
               onWatchScreen={call.watchScreen}
               onReconnectPeer={call.reconnectPeer}
               onNotify={showToast}

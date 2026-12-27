@@ -7,6 +7,7 @@ import { ScreenShareStage } from '@/components/call/ScreenShareStage';
 import { RemoteAudioPlayer } from '@/components/call/RemoteAudioPlayer';
 import type { RoomParticipantSummary } from '@/types/database';
 import type { RemotePeerSnapshot } from '@/lib/webrtc/peer-manager';
+import type { ScreenSharePreset } from '@/lib/webrtc/media-controller';
 
 type LayoutMode = 'grid' | 'speaker';
 
@@ -23,6 +24,8 @@ interface CallStageProps {
   watchingScreenUserId: string | null;
   remotePeers: Map<string, RemotePeerSnapshot>;
   hasTurn: boolean;
+  screenSharePreset: ScreenSharePreset;
+  onChangeScreenPreset: (preset: ScreenSharePreset) => void;
   onWatchScreen: (userId: string | null) => void;
   onReconnectPeer: (userId: string) => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
@@ -48,6 +51,8 @@ export function CallStage({
   watchingScreenUserId,
   remotePeers,
   hasTurn,
+  screenSharePreset,
+  onChangeScreenPreset,
   onWatchScreen,
   onReconnectPeer,
   onNotify,
@@ -239,6 +244,35 @@ export function CallStage({
 
         {/* Active screen shares switcher (choose 1 stream at a time) + Fullscreen */}
         <div className="flex flex-wrap items-center gap-1.5">
+          {screenSharing && (
+            <div
+              title="Chế độ chất lượng màn hình bạn đang phát"
+              className="inline-flex min-h-[36px] items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[11px]"
+            >
+              <button
+                type="button"
+                onClick={() => onChangeScreenPreset('detail')}
+                className={`rounded-lg px-2.5 py-1 font-semibold transition-colors ${
+                  screenSharePreset === 'detail'
+                    ? 'bg-[#F97316] text-white'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                Sắc nét (Chữ)
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeScreenPreset('motion')}
+                className={`rounded-lg px-2.5 py-1 font-semibold transition-colors ${
+                  screenSharePreset === 'motion'
+                    ? 'bg-[#F97316] text-white'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                Mượt (60fps)
+              </button>
+            </div>
+          )}
           {activeSharers.map((sharer) => {
             const isWatching = watchingScreenUserId === sharer.user_id;
             return (
@@ -283,6 +317,8 @@ export function CallStage({
             presenterName={watchedPresenter.display_name}
             isOwnScreen={watchedPresenter.user_id === selfUserId}
             stream={watchedScreenStream}
+            screenSharePreset={screenSharePreset}
+            onChangeScreenPreset={onChangeScreenPreset}
             onStopWatching={() => onWatchScreen(null)}
             onNotify={onNotify}
           />

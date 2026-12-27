@@ -9,11 +9,14 @@ import {
   Monitor,
   Loader2,
 } from 'lucide-react';
+import type { ScreenSharePreset } from '@/lib/webrtc/media-controller';
 
 interface ScreenShareStageProps {
   presenterName: string;
   isOwnScreen: boolean;
   stream: MediaStream | null;
+  screenSharePreset?: ScreenSharePreset;
+  onChangeScreenPreset?: (preset: ScreenSharePreset) => void;
   onStopWatching: () => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
@@ -22,12 +25,15 @@ export function ScreenShareStage({
   presenterName,
   isOwnScreen,
   stream,
+  screenSharePreset = 'detail',
+  onChangeScreenPreset,
   onStopWatching,
   onNotify,
 }: ScreenShareStageProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [resolutionLabel, setResolutionLabel] = useState<string | null>(null);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -37,6 +43,7 @@ export function ScreenShareStage({
       void el.play().catch(() => {});
     } else {
       el.srcObject = null;
+      setResolutionLabel(null);
     }
   }, [stream]);
 
@@ -94,6 +101,18 @@ export function ScreenShareStage({
           autoPlay
           playsInline
           muted
+          onLoadedMetadata={(e) => {
+            const v = e.currentTarget;
+            if (v.videoWidth > 0 && v.videoHeight > 0) {
+              setResolutionLabel(`${v.videoWidth}×${v.videoHeight}`);
+            }
+          }}
+          onResize={(e) => {
+            const v = e.currentTarget;
+            if (v.videoWidth > 0 && v.videoHeight > 0) {
+              setResolutionLabel(`${v.videoWidth}×${v.videoHeight}`);
+            }
+          }}
           className="h-full w-full object-contain"
         />
       ) : (
@@ -112,9 +131,40 @@ export function ScreenShareStage({
               ? 'Xem trước màn hình bạn đang chia sẻ'
               : `Đang xem màn hình của ${presenterName}`}
           </span>
+          {resolutionLabel && (
+            <span className="shrink-0 rounded-md bg-white/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+              {resolutionLabel}
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-1.5">
+          {isOwnScreen && onChangeScreenPreset && (
+            <div className="inline-flex items-center rounded-xl bg-black/75 p-0.5 text-[11px] backdrop-blur-md">
+              <button
+                type="button"
+                onClick={() => onChangeScreenPreset('detail')}
+                className={`rounded-lg px-2 py-1 font-semibold transition-colors ${
+                  screenSharePreset === 'detail'
+                    ? 'bg-[#F97316] text-white'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                Sắc nét
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeScreenPreset('motion')}
+                className={`rounded-lg px-2 py-1 font-semibold transition-colors ${
+                  screenSharePreset === 'motion'
+                    ? 'bg-[#F97316] text-white'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                Mượt 60fps
+              </button>
+            </div>
+          )}
           <button
             type="button"
             onClick={() => {

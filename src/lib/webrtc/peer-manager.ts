@@ -1,5 +1,6 @@
 import type { RealtimeChannel } from '@supabase/supabase-js';
 import { getRtcConfiguration } from '@/lib/webrtc/ice-config';
+import type { ScreenSharePreset } from '@/lib/webrtc/media-controller';
 
 export interface PeerMediaFlags {
   micEnabled: boolean;
@@ -118,6 +119,7 @@ export class PeerManager {
   private localCameraTrack: MediaStreamTrack | null = null;
   private localScreenStream: MediaStream | null = null;
   private localScreenTrack: MediaStreamTrack | null = null;
+  private localScreenPreset: ScreenSharePreset = 'detail';
   private localFlags: PeerMediaFlags = { ...DEFAULT_FLAGS };
   private destroyed = false;
 
@@ -229,9 +231,17 @@ export class PeerManager {
     this.applyAdaptiveCameraBitrate();
   }
 
-  setLocalScreenStream(stream: MediaStream | null, videoTrack: MediaStreamTrack | null): void {
+  setLocalScreenStream(
+    stream: MediaStream | null,
+    videoTrack: MediaStreamTrack | null,
+    preset: ScreenSharePreset = this.localScreenPreset
+  ): void {
     this.localScreenStream = stream;
     this.localScreenTrack = videoTrack;
+    this.localScreenPreset = preset;
+    if (videoTrack) {
+      videoTrack.contentHint = preset === 'detail' ? 'detail' : 'motion';
+    }
     this.localFlags = {
       ...this.localFlags,
       screenSharing: Boolean(stream && videoTrack),
@@ -245,6 +255,19 @@ export class PeerManager {
     if (!this.ready) return;
     for (const entry of this.peers.values()) {
       void this.syncScreenSender(entry);
+    }
+  }
+
+  setLocalScreenPreset(preset: ScreenSharePreset): void {
+    this.localScreenPreset = preset;
+    if (this.localScreenTrack) {
+      this.localScreenTrack.contentHint = preset === 'detail' ? 'detail' : 'motion';
+    }
+    if (!this.ready) return;
+    for (const entry of this.peers.values()) {
+      if (entry.screenSender) {
+        void this.applyScreenSenderParameters(entry);
+      }
     }
   }
 
@@ -472,12 +495,13 @@ export class PeerManager {
           }
         }
 
-        if (
-          entry.pc.signalingState === 'stable' &&
-          (entry.renegotiateAfterStable || this.hasUnnegotiatedTracks(entry))
-        ) {
-          entry.renegotiateAfterStable = false;
-          void this.triggerOffer(entry);
+        if (entry.pc.signalingState === 'stable') {
+          void this.applyScreenSenderParameters(entry);
+          this.applyAdaptiveCameraBitrate();
+          if (entry.renegotiateAfterStable || this.hasUnnegotiatedTracks(entry)) {
+            entry.renegotiateAfterStable = false;
+            void this.triggerOffer(entry);
+          }
         }
       } catch {
         entry.isSettingRemoteAnswerPending = false;
@@ -710,6 +734,8 @@ export class PeerManager {
           window.clearTimeout(entry.iceRestartTimer);
           entry.iceRestartTimer = null;
         }
+        void this.applyScreenSenderParameters(entry);
+        this.applyAdaptiveCameraBitrate();
         if (!entry.syncedOnConnect) {
           entry.syncedOnConnect = true;
           this.sendSignal({
@@ -823,21 +849,78 @@ export class PeerManager {
             this.localScreenTrack,
             this.localScreenStream
           );
+          this.preferSharpScreenCodec(entry.pc, entry.screenSender);
         }
 
-        const params = entry.screenSender.getParameters();
-        if (!params.encodings || params.encodings.length === 0) {
-          params.encodings = [{}];
-        }
-        params.encodings[0].maxBitrate = 3_000_000;
-        params.encodings[0].maxFramerate = 60;
-        await entry.screenSender.setParameters(params).catch(() => {});
+        await this.applyScreenSenderParameters(entry);
       } else if (entry.screenSender) {
         entry.pc.removeTrack(entry.screenSender);
         entry.screenSender = null;
       }
     } catch {
       // Ignore closed peer
+    }
+  }
+
+  private preferSharpScreenCodec(pc: RTCPeerConnection, sender: RTCRtpSender): void {
+    try {
+      if (typeof RTCRtpSender === 'undefined' || typeof RTCRtpSender.getCapabilities !== 'function') {
+        return;
+      }
+      const transceiver = pc.getTransceivers().find((t) => t.sender === sender);
+      if (!transceiver || typeof transceiver.setCodecPreferences !== 'function') return;
+
+      const capabilities = RTCRtpSender.getCapabilities('video');
+      if (!capabilities?.codecs?.length) return;
+
+      const rank = (mimeType: string): number => {
+        const lower = mimeType.toLowerCase();
+        if (lower === 'video/vp9') return 0;
+        if (lower === 'video/h264') return 1;
+        if (lower === 'video/av1') return 2;
+        if (lower === 'video/vp8') return 3;
+        return 4;
+      };
+
+      const sorted = [...capabilities.codecs].sort((a, b) => rank(a.mimeType) - rank(b.mimeType));
+      transceiver.setCodecPreferences(sorted);
+    } catch {
+      // Fall back to default browser codec selection
+    }
+  }
+
+  private async applyScreenSenderParameters(entry: PeerEntry): Promise<void> {
+    const sender = entry.screenSender;
+    if (!sender || !this.localScreenTrack) return;
+
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        return;
+      }
+
+      const isDetail = this.localScreenPreset === 'detail';
+      params.degradationPreference = isDetail ? 'maintain-resolution' : 'maintain-framerate';
+      params.encodings[0].scaleResolutionDownBy = 1;
+      params.encodings[0].maxBitrate = isDetail ? 4_000_000 : 3_500_000;
+      params.encodings[0].maxFramerate = isDetail ? 30 : 60;
+      params.encodings[0].priority = 'high';
+
+      try {
+        await sender.setParameters(params);
+      } catch {
+        // Retry without optional priority/degradation fields on stricter browser builds
+        const fallback = sender.getParameters();
+        if (fallback.encodings && fallback.encodings.length > 0) {
+          fallback.degradationPreference = isDetail ? 'maintain-resolution' : 'maintain-framerate';
+          fallback.encodings[0].scaleResolutionDownBy = 1;
+          fallback.encodings[0].maxBitrate = isDetail ? 4_000_000 : 3_500_000;
+          fallback.encodings[0].maxFramerate = isDetail ? 30 : 60;
+          await sender.setParameters(fallback).catch(() => {});
+        }
+      }
+    } catch {
+      // Ignore before negotiation completes
     }
   }
 

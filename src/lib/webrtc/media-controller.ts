@@ -14,6 +14,8 @@ export interface CameraAcquireResult {
   errorMessage: string | null;
 }
 
+export type ScreenSharePreset = 'detail' | 'motion';
+
 export interface ScreenAcquireResult {
   stream: MediaStream | null;
   videoTrack: MediaStreamTrack | null;
@@ -109,10 +111,14 @@ export function stopTrackSafely(track: MediaStreamTrack | null | undefined): voi
 }
 
 /**
- * Acquires screen share stream targeting 720p @ 60fps per REQ-045.
+ * Acquires screen share stream with two presets:
+ * - 'detail' (default): Crisp native 1080p @ 30fps with contentHint='detail' for sharp text/code.
+ * - 'motion': Smooth 720p @ 60fps with contentHint='motion' for gaming/fast video (REQ-045).
  * Works alongside an active camera track (REQ-054).
  */
-export async function acquireScreenShareStream(): Promise<ScreenAcquireResult> {
+export async function acquireScreenShareStream(
+  preset: ScreenSharePreset = 'detail'
+): Promise<ScreenAcquireResult> {
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {
     return {
       stream: null,
@@ -122,19 +128,28 @@ export async function acquireScreenShareStream(): Promise<ScreenAcquireResult> {
     };
   }
 
+  const videoConstraints: MediaTrackConstraints =
+    preset === 'detail'
+      ? {
+          width: { ideal: 1920, max: 2560 },
+          height: { ideal: 1080, max: 1440 },
+          frameRate: { ideal: 30, max: 30 },
+        }
+      : {
+          width: { ideal: 1280, max: 1920 },
+          height: { ideal: 720, max: 1080 },
+          frameRate: { ideal: 60, max: 60 },
+        };
+
   try {
     const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: {
-        width: { ideal: 1280, max: 1920 },
-        height: { ideal: 720, max: 1080 },
-        frameRate: { ideal: 60, max: 60 },
-      },
+      video: videoConstraints,
       audio: false,
     });
 
     const videoTrack = stream.getVideoTracks()[0] ?? null;
     if (videoTrack) {
-      videoTrack.contentHint = 'motion';
+      videoTrack.contentHint = preset === 'detail' ? 'detail' : 'motion';
     }
 
     return {
@@ -161,6 +176,31 @@ export async function acquireScreenShareStream(): Promise<ScreenAcquireResult> {
       cancelled: false,
       errorMessage: mapMediaErrorToVietnamese(err, 'screen'),
     };
+  }
+}
+
+export async function applyScreenSharePresetToTrack(
+  videoTrack: MediaStreamTrack | null | undefined,
+  preset: ScreenSharePreset
+): Promise<void> {
+  if (!videoTrack || videoTrack.readyState !== 'live') return;
+  videoTrack.contentHint = preset === 'detail' ? 'detail' : 'motion';
+  try {
+    await videoTrack.applyConstraints(
+      preset === 'detail'
+        ? {
+            width: { ideal: 1920, max: 2560 },
+            height: { ideal: 1080, max: 1440 },
+            frameRate: { ideal: 30, max: 30 },
+          }
+        : {
+            width: { ideal: 1280, max: 1920 },
+            height: { ideal: 720, max: 1080 },
+            frameRate: { ideal: 60, max: 60 },
+          }
+    );
+  } catch {
+    // Ignore constraint rejection on browsers with fixed display capture geometry
   }
 }
 

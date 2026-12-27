@@ -9,8 +9,10 @@ import {
   acquireCameraTrack,
   acquireMicrophoneTrack,
   acquireScreenShareStream,
+  applyScreenSharePresetToTrack,
   stopStreamSafely,
   stopTrackSafely,
+  type ScreenSharePreset,
 } from '@/lib/webrtc/media-controller';
 import { PeerManager, type RemotePeerSnapshot } from '@/lib/webrtc/peer-manager';
 import {
@@ -52,6 +54,7 @@ export function useRoomCall({
   const [connectionQuality, setConnectionQuality] =
     useState<ConnectionQualitySnapshot>(IDLE_QUALITY);
   const [hasTurn, setHasTurn] = useState(false);
+  const [screenSharePreset, setScreenSharePresetState] = useState<ScreenSharePreset>('detail');
   const [cameraBusy, setCameraBusy] = useState(false);
   const [screenBusy, setScreenBusy] = useState(false);
 
@@ -393,7 +396,8 @@ export function useRoomCall({
 
     setScreenBusy(true);
     try {
-      const { stream, videoTrack, cancelled, errorMessage } = await acquireScreenShareStream();
+      const { stream, videoTrack, cancelled, errorMessage } =
+        await acquireScreenShareStream(screenSharePreset);
       if (cancelled) return;
       if (!stream || !videoTrack) {
         if (errorMessage) notifyRef.current(errorMessage, 'error');
@@ -404,13 +408,17 @@ export function useRoomCall({
       setLocalScreenStream(stream);
       setScreenSharing(true);
 
-      peerManagerRef.current.setLocalScreenStream(stream, videoTrack);
+      peerManagerRef.current.setLocalScreenStream(stream, videoTrack, screenSharePreset);
       peerManagerRef.current.updateLocalFlags({
         screenSharing: true,
         screenStreamId: stream.id,
       });
       syncServerScreenFlag(roomId, true);
-      notifyRef.current('Đang phát màn hình (mục tiêu 720p 60fps).');
+      notifyRef.current(
+        screenSharePreset === 'detail'
+          ? 'Đang phát màn hình chế độ Sắc nét (ưu tiên chữ rõ 1080p).'
+          : 'Đang phát màn hình chế độ Mượt mà (720p 60fps chơi game).'
+      );
 
       videoTrack.onended = () => {
         stopLocalScreenShare();
@@ -418,7 +426,24 @@ export function useRoomCall({
     } finally {
       setScreenBusy(false);
     }
-  }, [roomId, screenBusy, screenSharing, stopLocalScreenShare, syncServerScreenFlag]);
+  }, [roomId, screenBusy, screenSharePreset, screenSharing, stopLocalScreenShare, syncServerScreenFlag]);
+
+  const setScreenSharePreset = useCallback(
+    async (preset: ScreenSharePreset) => {
+      setScreenSharePresetState(preset);
+      const track = screenStreamRef.current?.getVideoTracks()[0] ?? null;
+      if (track) {
+        await applyScreenSharePresetToTrack(track, preset);
+      }
+      peerManagerRef.current?.setLocalScreenPreset(preset);
+      notifyRef.current(
+        preset === 'detail'
+          ? 'Đã chuyển chia sẻ màn hình sang Sắc nét (đọc chữ / code 1080p).'
+          : 'Đã chuyển chia sẻ màn hình sang Mượt mà (chơi game 60fps).'
+      );
+    },
+    []
+  );
 
   // REQ-040 & REQ-044: each viewer watches at most 1 screen stream at a time, with retry if stream takes >1.5s
   const watchScreen = useCallback(
@@ -464,10 +489,12 @@ export function useRoomCall({
     remotePeers,
     connectionQuality,
     hasTurn,
+    screenSharePreset,
     toggleMic,
     toggleDeafen,
     toggleCamera,
     toggleScreenShare,
+    setScreenSharePreset,
     watchScreen,
     reconnectPeer,
   };
