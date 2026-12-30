@@ -105,6 +105,14 @@ export function useWorkspaceRealtime({
         ids.add(currentUserId);
         setOnlineUserIds(ids);
       })
+      .on('presence', { event: 'leave' }, () => {
+        // When another user's tab closes and drops off Presence, refresh room seats
+        // shortly after so closed tabs vanish immediately without stale ghost avatars.
+        window.setTimeout(() => {
+          scheduleRoomsRefresh();
+          scheduleMembersRefresh();
+        }, 1200);
+      })
       .on('broadcast', { event: 'profile-updated' }, ({ payload }) => {
         if (payload?.userId && typeof payload.display_name === 'string') {
           handlersRef.current.onRemoteProfileUpdated({
@@ -199,12 +207,37 @@ export function useWorkspaceRealtime({
 
     const handlePageHide = (event: PageTransitionEvent) => {
       // On mobile (Android/iOS), switching apps fires `pagehide` — NEVER kick the user out!
-      // Keep the room slot alive for background voice calls; true force-close is swept by cleanup.
+      // Keep the room slot alive for background voice calls; true force-close is swept after 60s.
       if (isMobileDevice || event.persisted) return;
-      if (roomIdRef.current && navigator.sendBeacon) {
-        navigator.sendBeacon(`/api/rooms/${roomIdRef.current}/leave`);
+      const rid = roomIdRef.current;
+      if (!rid) return;
+
+      // Broadcast immediately over open WebSocket + send reliable keepalive leave request
+      if (channelRef.current) {
+        void channelRef.current.send({
+          type: 'broadcast',
+          event: 'rooms-updated',
+          payload: { actorId: currentUserId },
+        });
+      }
+
+      try {
+        void fetch(`/api/rooms/${rid}/leave`, {
+          method: 'POST',
+          keepalive: true,
+          credentials: 'same-origin',
+        });
+      } catch {
+        if (navigator.sendBeacon) {
+          navigator.sendBeacon(`/api/rooms/${rid}/leave`);
+        }
       }
     };
+
+    // Send an immediate ping on join so liveness timestamp is stamped right away
+    if (navigator.onLine) {
+      sendHeartbeat('ping');
+    }
 
     window.addEventListener('offline', handleOffline);
     window.addEventListener('online', handleOnline);
@@ -218,7 +251,7 @@ export function useWorkspaceRealtime({
       window.removeEventListener('pagehide', handlePageHide);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [currentRoomId]);
+  }, [currentRoomId, currentUserId]);
 
   return { onlineUserIds, broadcastProfileUpdate, broadcastRoomsChanged };
 }

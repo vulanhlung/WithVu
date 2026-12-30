@@ -46,11 +46,13 @@ export async function POST(
         .eq('room_id', roomId)
         .eq('user_id', guard.profile.id);
     } else {
+      // Stamp disconnected_at as last-alive heartbeat timestamp while connection_status = 'connected'
+      // (cleanup_expired_participants RPC only checks 'reconnecting', while ghost sweep checks >60s stale)
       await admin
         .from('room_participants')
         .update({
           connection_status: 'connected',
-          disconnected_at: null,
+          disconnected_at: new Date().toISOString(),
         })
         .eq('room_id', roomId)
         .eq('user_id', guard.profile.id);

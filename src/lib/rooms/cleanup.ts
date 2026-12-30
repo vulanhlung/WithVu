@@ -39,23 +39,62 @@ export async function cleanupEmptyRoom(roomId: string, deleteIfTemporary = true)
   }
 }
 
+const STALE_CONNECTED_TIMEOUT_MS = 60_000; // 4 missed 15s heartbeats => ghost/crashed tab
+
 /**
- * Runs the SQL RPC to evict participants whose 30-second reconnect window expired,
- * and cleans up any rooms that became empty.
+ * Evicts both:
+ * 1. Participants stuck in 'reconnecting' for >30s (via SQL RPC).
+ * 2. Ghost 'connected' participants whose tab crashed or closed without reaching /leave
+ *    (no heartbeat for >60s, tracked via disconnected_at / joined_at).
+ * Cleans up any rooms that became empty as a result.
  */
 export async function runExpiredParticipantsCleanup(): Promise<number> {
   const admin = createAdminSupabaseClient();
+  let evictedRoomsCount = 0;
+
+  // 1. Evict expired 30s reconnecting slots
   const { data: emptyRooms } = await admin.rpc('cleanup_expired_participants');
 
-  if (!Array.isArray(emptyRooms) || emptyRooms.length === 0) {
-    return 0;
-  }
-
-  for (const item of emptyRooms) {
-    if (item && typeof item.empty_room_id === 'string') {
-      await cleanupEmptyRoom(item.empty_room_id, Boolean(item.was_temporary));
+  if (Array.isArray(emptyRooms) && emptyRooms.length > 0) {
+    for (const item of emptyRooms) {
+      if (item && typeof item.empty_room_id === 'string') {
+        await cleanupEmptyRoom(item.empty_room_id, Boolean(item.was_temporary));
+        evictedRoomsCount += 1;
+      }
     }
   }
 
-  return emptyRooms.length;
+  // 2. Evict ghost 'connected' participants who stopped sending 15s heartbeats (>60s stale)
+  const { data: connectedRows } = await admin
+    .from('room_participants')
+    .select('id, room_id, joined_at, disconnected_at')
+    .eq('connection_status', 'connected');
+
+  const now = Date.now();
+  const staleRows = (connectedRows ?? []).filter((row) => {
+    const lastAliveIso = row.disconnected_at ?? row.joined_at;
+    const lastAliveMs = Date.parse(lastAliveIso);
+    return Number.isFinite(lastAliveMs) && now - lastAliveMs > STALE_CONNECTED_TIMEOUT_MS;
+  });
+
+  if (staleRows.length > 0) {
+    const staleIds = staleRows.map((r) => r.id);
+    const affectedRoomIds = Array.from(new Set(staleRows.map((r) => r.room_id)));
+
+    await admin.from('room_participants').delete().in('id', staleIds);
+    evictedRoomsCount += staleIds.length;
+
+    for (const roomId of affectedRoomIds) {
+      const { count } = await admin
+        .from('room_participants')
+        .select('id', { count: 'exact', head: true })
+        .eq('room_id', roomId);
+
+      if ((count ?? 0) === 0) {
+        await cleanupEmptyRoom(roomId, true);
+      }
+    }
+  }
+
+  return evictedRoomsCount;
 }
