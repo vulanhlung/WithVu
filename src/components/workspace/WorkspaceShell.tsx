@@ -853,6 +853,7 @@ export function WorkspaceShell({
               selfAvatarUrl={profile.avatar_url}
               participants={activeRoom.participants}
               messages={chat.messages}
+              spokenTranscript={captions.transcriptLog}
               loading={chat.loading}
               aiThinkingBy={chat.aiThinkingBy}
               onAiThinkingChange={chat.setAiThinkingBy}

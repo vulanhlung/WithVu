@@ -57,13 +57,22 @@ export interface GeminiHistoryItem {
   senderName: string;
   isAi: boolean;
   text: string;
+  time?: string;
+}
+
+export interface GeminiSpokenItem {
+  speaker: string;
+  text: string;
+  time?: string;
 }
 
 export interface GeminiAskInput {
   roomName: string;
   askerName: string;
   prompt: string;
+  participants: string[];
   history: GeminiHistoryItem[];
+  spokenTranscript: GeminiSpokenItem[];
   image?: {
     mimeType: string;
     base64Data: string;
@@ -106,17 +115,34 @@ export async function askGeminiAssistant(input: GeminiAskInput): Promise<GeminiA
   }
 
   const systemInstruction = [
-    `Bạn là Trợ lý AI trong phòng gọi nhóm "${input.roomName}" của ứng dụng With Vu (nhóm bạn thân học lập trình, học tập và chơi game).`,
+    `Bạn là Trợ lý AI đồng hành trong phòng gọi nhóm "${input.roomName}" của ứng dụng With Vu (nhóm bạn thân học lập trình, học tập và chơi game).`,
+    'Khả năng nắm bắt ngữ cảnh:',
+    '- Bạn được cung cấp danh sách thành viên đang trong phòng, lịch sử trò chuyện trong khung Chat của phiên gọi, và (nếu phòng bật Phụ đề CC) cả lời nói thực tế mọi người vừa trao đổi qua micro.',
+    '- Hãy chủ động kết nối mạch trò chuyện xuyên suốt: nhớ ai đã nói/hỏi gì trước đó để trả lời tự nhiên các câu hỏi nối tiếp ("ý vừa nãy", "tóm tắt nãy giờ", "chốt lại việc cần làm", "sửa tiếp đoạn code trên").',
     'Quy tắc trả lời:',
-    '- Trả lời bằng tiếng Việt tự nhiên, ngắn gọn, đi thẳng vào trọng tâm (tối đa ~1.400 ký tự để đọc gọn trong khung chat).',
-    '- Nếu người dùng hỏi về code, lỗi bug hoặc gửi ảnh chụp màn hình/bài tập: giải thích rõ nguyên nhân và đưa ví dụ sửa ngắn gọn bằng khối ```code```.',
+    '- Trả lời bằng tiếng Việt tự nhiên, súc tích, đi thẳng vào trọng tâm (tối đa ~1.600 ký tự để đọc gọn trong khung chat).',
+    '- Khi được nhờ tóm tắt hoặc chốt việc: trình bày theo gạch đầu dòng ngắn gọn (Chủ đề chính / Ý đã chốt / Việc cần làm theo tên từng người nếu có).',
+    '- Nếu hỏi về code, lỗi bug hoặc ảnh chụp: chỉ rõ nguyên nhân và đưa ví dụ sửa ngắn bằng khối ```code```.',
     '- Không sử dụng thẻ HTML thô; chỉ dùng văn bản thuần, gạch đầu dòng và khối mã markdown đơn giản.',
-    '- Nếu không đủ thông tin, hãy nêu ngắn gọn cần thêm chi tiết gì.',
+    '- Nếu thông tin chưa có trong ngữ cảnh chat hay phụ đề, hãy nói thẳng ngắn gọn thay vì bịa đặt.',
   ].join('\n');
 
+  const participantsLine =
+    input.participants.length > 0
+      ? `Thành viên hiện đang trong phòng (${input.participants.length}): ${input.participants.join(', ')}`
+      : '';
+
+  const spokenLines = input.spokenTranscript
+    .slice(-40)
+    .map((s) => `${s.time ? `[${s.time}] ` : ''}${s.speaker}: ${s.text}`)
+    .join('\n');
+
   const contextLines = input.history
-    .slice(-8)
-    .map((h) => `${h.isAi ? '[Trợ lý AI]' : `[${h.senderName}]`}: ${h.text}`)
+    .slice(-30)
+    .map(
+      (h) =>
+        `${h.time ? `[${h.time}] ` : ''}${h.isAi ? '[Trợ lý AI]' : `[${h.senderName}]`}: ${h.text}`
+    )
     .join('\n');
 
   const userParts: Array<
@@ -124,11 +150,17 @@ export async function askGeminiAssistant(input: GeminiAskInput): Promise<GeminiA
   > = [];
 
   const textBlock = [
-    contextLines ? `Ngữ cảnh gần đây trong phòng:\n${contextLines}\n` : '',
-    `Câu hỏi mới từ ${input.askerName}:\n${input.prompt || 'Hãy phân tích và giải thích hình ảnh đính kèm giúp mình.'}`,
+    participantsLine,
+    spokenLines
+      ? `--- Lời nói trao đổi qua micro trong phòng (Phụ đề trực tiếp) ---\n${spokenLines}`
+      : '',
+    contextLines
+      ? `--- Lịch sử trò chuyện trong khung Chat của phiên gọi ---\n${contextLines}`
+      : '',
+    `--- Yêu cầu mới từ ${input.askerName} ---\n${input.prompt || 'Hãy phân tích và giải thích hình ảnh đính kèm giúp mình.'}`,
   ]
     .filter(Boolean)
-    .join('\n');
+    .join('\n\n');
 
   userParts.push({ text: textBlock });
 
@@ -168,7 +200,7 @@ export async function askGeminiAssistant(input: GeminiAskInput): Promise<GeminiA
             },
           ],
           generationConfig: {
-            maxOutputTokens: 700,
+            maxOutputTokens: 900,
           },
         }),
         signal: controller.signal,

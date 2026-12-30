@@ -27,6 +27,7 @@ import {
 import { Avatar } from '@/components/ui/Avatar';
 import { ImageLightbox } from '@/components/chat/ImageLightbox';
 import type { ChatDeltaEvent } from '@/hooks/useRoomChat';
+import type { LiveCaptionLine } from '@/hooks/useLiveCaptions';
 import type {
   ChatMessageItem,
   MessageReactionSummary,
@@ -41,6 +42,7 @@ interface ChatPanelProps {
   selfAvatarUrl: string | null;
   participants: RoomParticipantSummary[];
   messages: ChatMessageItem[];
+  spokenTranscript: LiveCaptionLine[];
   loading: boolean;
   aiThinkingBy: string | null;
   onAiThinkingChange: (askerName: string | null) => void;
@@ -168,6 +170,7 @@ export function ChatPanel({
   selfAvatarUrl,
   participants,
   messages,
+  spokenTranscript,
   loading,
   aiThinkingBy,
   onAiThinkingChange,
@@ -214,10 +217,20 @@ export function ChatPanel({
     onAiThinkingChange(selfDisplayName);
     onBroadcastDelta({ type: 'ai-thinking', active: true, askerName: selfDisplayName });
     try {
+      const recentSpoken = spokenTranscript.slice(-40).map((line) => ({
+        speaker: line.displayName,
+        text: line.text.slice(0, 400),
+        time: formatTime(new Date(line.updatedAt).toISOString()),
+      }));
+
       const res = await fetch(`/api/rooms/${roomId}/ai`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messageId, prompt: promptText }),
+        body: JSON.stringify({
+          messageId,
+          prompt: promptText,
+          spokenTranscript: recentSpoken,
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.message) {
@@ -565,11 +578,36 @@ export function ChatPanel({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {/* Ephemeral notice */}
+      {/* Ephemeral notice + live AI conversation memory bar */}
       <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-primary)]/60 px-3.5 py-2 text-[11px] text-[var(--text-secondary)]">
-        Tin nhắn trong <strong className="text-[var(--text-primary)]">{roomName}</strong> tự xóa
-        khi phòng trống. Gõ <strong className="text-[#F97316]">@AI</strong> (kèm ảnh nếu cần) để
-        hỏi Trợ lý AI chung cho cả phòng.
+        <p>
+          Tin nhắn trong <strong className="text-[var(--text-primary)]">{roomName}</strong> tự xóa
+          khi phòng trống. Gõ <strong className="text-[#F97316]">@AI</strong> (kèm ảnh nếu cần) để
+          hỏi Trợ lý AI chung cho cả phòng.
+        </p>
+        <div className="mt-1.5 flex items-center justify-between gap-2">
+          <span className="inline-flex min-w-0 items-center gap-1.5 truncate text-[10px] text-[var(--text-secondary)]">
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+            <span className="truncate">
+              Trí nhớ AI: {Math.min(messages.filter((m) => !m.is_revoked).length, 30)} tin chat
+              {spokenTranscript.length > 0
+                ? ` • ${Math.min(spokenTranscript.length, 40)} câu nói (CC)`
+                : ' • Bật CC để AI nghe cả lời nói'}
+            </span>
+          </span>
+          {(messages.length > 0 || spokenTranscript.length > 0) && (
+            <button
+              type="button"
+              onClick={() => {
+                setInput('@AI Tóm tắt nhanh cuộc trò chuyện nãy giờ và các ý đã chốt giúp cả phòng.');
+                inputRef.current?.focus();
+              }}
+              className="shrink-0 rounded-md border border-[#F97316]/40 bg-[#F97316]/10 px-2 py-0.5 text-[10px] font-semibold text-[#F97316] transition-colors hover:bg-[#F97316] hover:text-white"
+            >
+              Tóm tắt
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Messages feed */}

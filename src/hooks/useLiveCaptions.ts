@@ -550,6 +550,7 @@ export function useLiveCaptions({
     engine,
     status,
     activeLines,
+    transcriptLog,
     transcriptCount: transcriptLog.length,
     toggleCaptions,
     downloadTranscript,

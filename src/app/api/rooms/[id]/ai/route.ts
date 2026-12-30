@@ -12,6 +12,7 @@ import {
   isAiMessageContent,
   stripAiMessagePrefix,
   type GeminiHistoryItem,
+  type GeminiSpokenItem,
 } from '@/lib/ai/gemini';
 import { broadcastChannelEvent } from '@/lib/supabase/realtime-server';
 import type { ChatMessageItem, ReplyPreview } from '@/types/database';
@@ -19,6 +20,16 @@ import type { ChatMessageItem, ReplyPreview } from '@/types/database';
 const askAiSchema = z.object({
   messageId: z.string().uuid(),
   prompt: z.string().trim().max(2000).optional(),
+  spokenTranscript: z
+    .array(
+      z.object({
+        speaker: z.string().trim().min(1).max(60),
+        text: z.string().trim().min(1).max(400),
+        time: z.string().trim().max(16).optional(),
+      })
+    )
+    .max(50)
+    .optional(),
 });
 
 interface RawRecentMessage {
@@ -27,7 +38,24 @@ interface RawRecentMessage {
   content: string | null;
   image_path: string | null;
   is_revoked: boolean;
+  created_at: string;
   users: { display_name: string } | Array<{ display_name: string }> | null;
+}
+
+interface RawParticipantRow {
+  users: { display_name: string } | Array<{ display_name: string }> | null;
+}
+
+function formatShortTime(iso: string): string {
+  try {
+    return new Date(iso).toLocaleTimeString('vi-VN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      timeZone: 'Asia/Ho_Chi_Minh',
+    });
+  } catch {
+    return '';
+  }
 }
 
 function unwrapName(u: RawRecentMessage['users']): string {
@@ -79,8 +107,8 @@ export async function POST(
 
     const admin = createAdminSupabaseClient();
 
-    // Load room name, triggering message, and last 10 room messages in parallel
-    const [roomRes, triggerRes, recentRes] = await Promise.all([
+    // Load room name, triggering message, active participants, and up to 35 recent messages in parallel
+    const [roomRes, triggerRes, recentRes, participantsRes] = await Promise.all([
       admin.from('rooms').select('name').eq('id', roomId).maybeSingle(),
       admin
         .from('messages')
@@ -90,11 +118,15 @@ export async function POST(
         .maybeSingle(),
       admin
         .from('messages')
-        .select('id, sender_id, content, image_path, is_revoked, users(display_name)')
+        .select('id, sender_id, content, image_path, is_revoked, created_at, users(display_name)')
         .eq('room_id', roomId)
         .eq('is_revoked', false)
         .order('created_at', { ascending: false })
-        .limit(10),
+        .limit(35),
+      admin
+        .from('room_participants')
+        .select('users(display_name)')
+        .eq('room_id', roomId),
     ]);
 
     const triggerMsg = triggerRes.data;
@@ -144,9 +176,16 @@ export async function POST(
       return {
         senderName: isAi ? AI_DISPLAY_NAME : unwrapName(m.users),
         isAi,
-        text: (stripAiMessagePrefix(m.content) ?? '').slice(0, 500),
+        text: (stripAiMessagePrefix(m.content) ?? '').slice(0, 600),
+        time: formatShortTime(m.created_at),
       };
     });
+
+    const participantNames = ((participantsRes.data ?? []) as unknown as RawParticipantRow[])
+      .map((row) => unwrapName(row.users))
+      .filter(Boolean);
+
+    const spokenTranscript: GeminiSpokenItem[] = (parsed.data.spokenTranscript ?? []).slice(-40);
 
     const rawPrompt = (parsed.data.prompt ?? triggerMsg.content ?? '')
       .replace(/(^|\s)@ai\b[:,-]?/gi, ' ')
@@ -156,7 +195,9 @@ export async function POST(
       roomName: roomRes.data?.name ?? 'Phòng gọi With Vu',
       askerName: guard.profile.display_name,
       prompt: rawPrompt,
+      participants: participantNames,
       history,
+      spokenTranscript,
       image: imagePayload,
     });
 
