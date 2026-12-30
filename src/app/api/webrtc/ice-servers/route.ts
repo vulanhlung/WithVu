@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { requireApprovedUser } from '@/lib/supabase/require-auth';
 import { getDefaultStunServers } from '@/lib/webrtc/ice-config';
 
-type TurnProvider = 'cloudflare' | 'metered' | 'static' | 'none';
+type TurnProvider = 'cloudflare' | 'turnix' | 'metered' | 'static' | 'none';
 
 interface IceServersResponse {
   iceServers: RTCIceServer[];
@@ -117,6 +117,56 @@ async function fetchCloudflareTurnServers(): Promise<RTCIceServer[]> {
   }
 }
 
+async function fetchTurnixTurnServers(
+  clientIp: string | null,
+  userId: string
+): Promise<RTCIceServer[]> {
+  const apiToken = process.env.TURNIX_API_TOKEN?.trim();
+  if (!apiToken) return [];
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3500);
+
+  try {
+    const res = await fetch('https://turnix.io/api/v1/credentials/ice', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiToken}`,
+        'Content-Type': 'application/json',
+        ...(clientIp ? { 'X-TURN-CLIENT-IP': clientIp } : {}),
+      },
+      body: JSON.stringify({
+        initiator_client: userId,
+        ttl: 3600,
+      }),
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+
+    if (!res.ok) return [];
+
+    const data = (await res.json().catch(() => ({}))) as {
+      iceServers?: RTCIceServer[];
+      ice_servers?: RTCIceServer[];
+    };
+
+    const rawList = Array.isArray(data.iceServers)
+      ? data.iceServers
+      : Array.isArray(data.ice_servers)
+        ? data.ice_servers
+        : [];
+
+    return rawList.filter(
+      (item): item is RTCIceServer =>
+        Boolean(item && typeof item === 'object' && 'urls' in item)
+    );
+  } catch {
+    clearTimeout(timeout);
+    return [];
+  }
+}
+
 async function fetchMeteredTurnServers(): Promise<RTCIceServer[]> {
   const appName = process.env.METERED_APP_NAME?.trim();
   const apiKey = process.env.METERED_API_KEY?.trim();
@@ -169,11 +219,13 @@ function containsTurnServer(servers: RTCIceServer[]): boolean {
   });
 }
 
-export async function GET() {
+export async function GET(request: Request) {
   const auth = await requireApprovedUser();
   if (!auth.ok) return auth.response;
 
   const stunServers = getDefaultStunServers();
+  const forwardedFor = request.headers.get('x-forwarded-for');
+  const clientIp = forwardedFor ? forwardedFor.split(',')[0]?.trim() || null : null;
 
   // Priority 1: Cloudflare Realtime TURN (1 TB/month free allowance)
   const cloudflareTurns = await fetchCloudflareTurnServers();
@@ -186,7 +238,18 @@ export async function GET() {
     return NextResponse.json(payload, { headers: { 'Cache-Control': 'no-store' } });
   }
 
-  // Priority 2: Metered Dynamic API or Static TURN (Metered / Turnix / ExpressTURN)
+  // Priority 2: Turnix.io Free Tier (10 GB/month, no credit card required)
+  const turnixTurns = await fetchTurnixTurnServers(clientIp, auth.profile.id);
+  if (containsTurnServer(turnixTurns)) {
+    const payload: IceServersResponse = {
+      iceServers: [...turnixTurns, ...stunServers],
+      hasTurn: true,
+      turnProvider: 'turnix',
+    };
+    return NextResponse.json(payload, { headers: { 'Cache-Control': 'no-store' } });
+  }
+
+  // Priority 3: Metered Dynamic API or Static TURN (Metered / Backup)
   const meteredTurns = await fetchMeteredTurnServers();
   const staticTurns = getStaticTurnServers();
   const iceServers: RTCIceServer[] = [...stunServers, ...meteredTurns, ...staticTurns];
