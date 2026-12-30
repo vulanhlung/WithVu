@@ -7,6 +7,11 @@ import {
   isUserInRoom,
   validateUploadedImage,
 } from '@/lib/chat/queries';
+import {
+  AI_DISPLAY_NAME,
+  isAiMessageContent,
+  stripAiMessagePrefix,
+} from '@/lib/ai/gemini';
 import { broadcastChannelEvent } from '@/lib/supabase/realtime-server';
 import type { ChatMessageItem, ReplyPreview } from '@/types/database';
 
@@ -115,6 +120,10 @@ export async function POST(
       }
     }
 
+    if (textContent && isAiMessageContent(textContent)) {
+      textContent = stripAiMessagePrefix(textContent)?.trim() || null;
+    }
+
     if (!textContent && !imagePath) {
       return NextResponse.json(
         { error: 'Tin nhắn cần có nội dung văn bản hoặc hình ảnh.' },
@@ -168,10 +177,11 @@ export async function POST(
         users: { display_name: string } | Array<{ display_name: string }> | null;
       };
       const senderObj = Array.isArray(target.users) ? target.users[0] : target.users;
+      const targetIsAi = !target.is_revoked && isAiMessageContent(target.content);
       replyPreview = {
         id: target.id,
-        sender_name: senderObj?.display_name ?? 'Thành viên',
-        content: target.is_revoked ? null : target.content,
+        sender_name: targetIsAi ? AI_DISPLAY_NAME : (senderObj?.display_name ?? 'Thành viên'),
+        content: target.is_revoked ? null : stripAiMessagePrefix(target.content),
         has_image: Boolean(!target.is_revoked && target.image_path),
         is_revoked: target.is_revoked,
       };

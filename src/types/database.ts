@@ -105,6 +105,7 @@ export interface ChatMessageItem {
   image_url: string | null;
   is_edited: boolean;
   is_revoked: boolean;
+  is_ai?: boolean;
   reactions: MessageReactionSummary[];
   created_at: string;
 }

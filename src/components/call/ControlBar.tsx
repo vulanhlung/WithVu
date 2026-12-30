@@ -9,6 +9,7 @@ import {
   VideoOff,
   MonitorUp,
   MonitorOff,
+  Captions,
   PhoneOff,
   Loader2,
   SignalHigh,
@@ -24,12 +25,14 @@ interface ControlBarProps {
   cameraBusy: boolean;
   screenSharing: boolean;
   screenBusy: boolean;
+  captionsEnabled: boolean;
   leaving: boolean;
   connectionQuality: ConnectionQualitySnapshot;
   onToggleMic: () => void;
   onToggleDeafen: () => void;
   onToggleCamera: () => void;
   onToggleScreenShare: () => void;
+  onToggleCaptions: () => void;
   onLeave: () => void;
 }
 
@@ -40,12 +43,14 @@ export function ControlBar({
   cameraBusy,
   screenSharing,
   screenBusy,
+  captionsEnabled,
   leaving,
   connectionQuality,
   onToggleMic,
   onToggleDeafen,
   onToggleCamera,
   onToggleScreenShare,
+  onToggleCaptions,
   onLeave,
 }: ControlBarProps) {
   const qualityMeta =
@@ -153,6 +158,21 @@ export function ControlBar({
         ) : (
           <MonitorUp className="h-5 w-5" />
         )}
+      </button>
+
+      {/* Live Captions toggle (AI-6) */}
+      <button
+        type="button"
+        onClick={onToggleCaptions}
+        title={captionsEnabled ? 'Tắt phụ đề trực tiếp (CC)' : 'Bật phụ đề trực tiếp (CC)'}
+        aria-label={captionsEnabled ? 'Tắt phụ đề trực tiếp' : 'Bật phụ đề trực tiếp'}
+        className={`flex h-11 w-11 items-center justify-center rounded-xl border transition-all duration-150 ${
+          captionsEnabled
+            ? 'border-[#F97316] bg-[#F97316] text-white hover:bg-[#EA580C]'
+            : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:border-[#F97316]'
+        }`}
+      >
+        <Captions className="h-5 w-5" />
       </button>
 
       <div className="mx-0.5 h-7 w-px bg-[var(--border-subtle)]" />

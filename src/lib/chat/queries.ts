@@ -1,4 +1,9 @@
 import { createAdminSupabaseClient } from '@/lib/supabase/admin';
+import {
+  AI_DISPLAY_NAME,
+  isAiMessageContent,
+  stripAiMessagePrefix,
+} from '@/lib/ai/gemini';
 import type {
   ChatMessageItem,
   MessageReactionSummary,
@@ -160,11 +165,12 @@ export async function fetchRoomMessages(
     if (m.reply_to_id) {
       const target = messageMap.get(m.reply_to_id);
       if (target) {
+        const targetIsAi = !target.is_revoked && isAiMessageContent(target.content);
         const targetSender = unwrapSender(target.users);
         replyPreview = {
           id: target.id,
-          sender_name: targetSender.display_name,
-          content: target.is_revoked ? null : target.content,
+          sender_name: targetIsAi ? AI_DISPLAY_NAME : targetSender.display_name,
+          content: target.is_revoked ? null : stripAiMessagePrefix(target.content),
           has_image: Boolean(!target.is_revoked && target.image_path),
           is_revoked: target.is_revoked,
         };
@@ -181,18 +187,21 @@ export async function fetchRoomMessages(
         }))
       : [];
 
+    const isAi = !m.is_revoked && isAiMessageContent(m.content);
+
     return {
       id: m.id,
       room_id: m.room_id,
       sender_id: m.sender_id,
-      sender_name: sender.display_name,
-      sender_avatar_url: sender.avatar_url,
+      sender_name: isAi ? AI_DISPLAY_NAME : sender.display_name,
+      sender_avatar_url: isAi ? null : sender.avatar_url,
       reply_to_id: m.reply_to_id,
       reply_preview: replyPreview,
-      content: m.is_revoked ? null : m.content,
+      content: m.is_revoked ? null : stripAiMessagePrefix(m.content),
       image_url: !m.is_revoked && m.image_path ? (signedUrlMap.get(m.image_path) ?? null) : null,
       is_edited: m.is_edited,
       is_revoked: m.is_revoked,
+      is_ai: isAi,
       reactions,
       created_at: m.created_at,
     };

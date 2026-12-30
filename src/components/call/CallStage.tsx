@@ -5,9 +5,11 @@ import { LayoutGrid, Sparkles, Monitor, Maximize, Minimize, RotateCcw } from 'lu
 import { ParticipantTile } from '@/components/call/ParticipantTile';
 import { ScreenShareStage } from '@/components/call/ScreenShareStage';
 import { RemoteAudioPlayer } from '@/components/call/RemoteAudioPlayer';
+import { LiveCaptionsOverlay } from '@/components/call/LiveCaptionsOverlay';
 import type { RoomParticipantSummary } from '@/types/database';
 import type { RemotePeerSnapshot } from '@/lib/webrtc/peer-manager';
 import type { ScreenSharePreset } from '@/lib/webrtc/media-controller';
+import type { CaptionLanguage, LiveCaptionLine } from '@/hooks/useLiveCaptions';
 
 type LayoutMode = 'grid' | 'speaker';
 
@@ -26,6 +28,15 @@ interface CallStageProps {
   hasTurn: boolean;
   screenSharePreset: ScreenSharePreset;
   onChangeScreenPreset: (preset: ScreenSharePreset) => void;
+  captionsEnabled: boolean;
+  captionsLanguage: CaptionLanguage;
+  captionsSpeechSupported: boolean;
+  captionsListening: boolean;
+  captionLines: LiveCaptionLine[];
+  captionTranscriptCount: number;
+  onChangeCaptionsLanguage: (lang: CaptionLanguage) => void;
+  onDownloadTranscript: () => void;
+  onCloseCaptions: () => void;
   onWatchScreen: (userId: string | null) => void;
   onReconnectPeer: (userId: string) => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
@@ -53,6 +64,15 @@ export function CallStage({
   hasTurn,
   screenSharePreset,
   onChangeScreenPreset,
+  captionsEnabled,
+  captionsLanguage,
+  captionsSpeechSupported,
+  captionsListening,
+  captionLines,
+  captionTranscriptCount,
+  onChangeCaptionsLanguage,
+  onDownloadTranscript,
+  onCloseCaptions,
   onWatchScreen,
   onReconnectPeer,
   onNotify,
@@ -346,6 +366,20 @@ export function CallStage({
           </div>
         </div>
       )}
+      {/* Live Captions floating subtitle overlay (AI-6) */}
+      <LiveCaptionsOverlay
+        enabled={captionsEnabled}
+        language={captionsLanguage}
+        speechSupported={captionsSpeechSupported}
+        listening={captionsListening}
+        micEnabled={micEnabled}
+        deafened={deafened}
+        lines={captionLines}
+        transcriptCount={captionTranscriptCount}
+        onChangeLanguage={onChangeCaptionsLanguage}
+        onDownloadTranscript={onDownloadTranscript}
+        onClose={onCloseCaptions}
+      />
     </div>
   );
 }

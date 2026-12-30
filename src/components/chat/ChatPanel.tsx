@@ -22,6 +22,7 @@ import {
   X,
   Loader2,
   Check,
+  Sparkles,
 } from 'lucide-react';
 import { Avatar } from '@/components/ui/Avatar';
 import { ImageLightbox } from '@/components/chat/ImageLightbox';
@@ -41,11 +42,15 @@ interface ChatPanelProps {
   participants: RoomParticipantSummary[];
   messages: ChatMessageItem[];
   loading: boolean;
+  aiThinkingBy: string | null;
+  onAiThinkingChange: (askerName: string | null) => void;
   onMessagesChange: Dispatch<SetStateAction<ChatMessageItem[]>>;
   onBroadcastDelta: (delta: ChatDeltaEvent) => void;
   onRefresh: () => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
+
+const HAS_AI_MENTION = /(^|\s)@ai\b/i;
 
 const QUICK_EMOJIS = ['👍', '❤️', '😂', '😮', '🔥', '🎉', '👏', '😎', '🙏', '💯', '🤝', '⚡'];
 const REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '🔥', '🎉'];
@@ -65,11 +70,11 @@ function formatTime(iso: string): string {
 
 /**
  * Safe text renderer (never uses raw HTML injection - NFR-04):
- * - Auto-links only http:// and https:// URLs opening safely in a new tab (REQ-065)
- * - Highlights @mentions in brand orange #F97316 (REQ-074)
+ * - Renders fenced ```code``` blocks cleanly for @AI programming help
+ * - Renders inline `code`, safe http(s) links with rel="noopener noreferrer", and @mentions
  */
-function renderSafeMessageContent(text: string): ReactNode[] {
-  const tokenRegex = /(https?:\/\/[^\s<>"']+|@[\p{L}\p{N}_.-]+)/gu;
+function renderSafeInlineTokens(text: string, keyPrefix: string): ReactNode[] {
+  const tokenRegex = /(`[^`\n]+`|https?:\/\/[^\s<>"']+|@[\p{L}\p{N}_.-]+)/gu;
   const parts: ReactNode[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -79,10 +84,19 @@ function renderSafeMessageContent(text: string): ReactNode[] {
       parts.push(text.slice(lastIndex, match.index));
     }
     const token = match[0];
-    if (token.startsWith('http://') || token.startsWith('https://')) {
+    if (token.startsWith('`') && token.endsWith('`') && token.length >= 2) {
+      parts.push(
+        <code
+          key={`${keyPrefix}-${match.index}`}
+          className="rounded bg-[var(--bg-primary)] px-1.5 py-0.5 font-mono text-[12px] text-[#F97316]"
+        >
+          {token.slice(1, -1)}
+        </code>
+      );
+    } else if (token.startsWith('http://') || token.startsWith('https://')) {
       parts.push(
         <a
-          key={`${match.index}-${token}`}
+          key={`${keyPrefix}-${match.index}`}
           href={token}
           target="_blank"
           rel="noopener noreferrer"
@@ -92,10 +106,15 @@ function renderSafeMessageContent(text: string): ReactNode[] {
         </a>
       );
     } else if (token.startsWith('@')) {
+      const isAiTag = token.toLowerCase() === '@ai';
       parts.push(
         <span
-          key={`${match.index}-${token}`}
-          className="rounded bg-[#F97316]/15 px-1 font-medium text-[#F97316]"
+          key={`${keyPrefix}-${match.index}`}
+          className={`rounded px-1 font-semibold ${
+            isAiTag
+              ? 'bg-[#F97316] text-white'
+              : 'bg-[#F97316]/15 text-[#F97316]'
+          }`}
         >
           {token}
         </span>
@@ -110,6 +129,37 @@ function renderSafeMessageContent(text: string): ReactNode[] {
   return parts;
 }
 
+function renderSafeMessageContent(text: string): ReactNode[] {
+  const fenceRegex = /```(?:[a-zA-Z0-9_+-]+)?\n?([\s\S]*?)```/g;
+  const nodes: ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let blockIdx = 0;
+
+  while ((match = fenceRegex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(...renderSafeInlineTokens(text.slice(lastIndex, match.index), `t${blockIdx}`));
+    }
+    const codeBody = (match[1] ?? '').replace(/\n$/, '');
+    nodes.push(
+      <pre
+        key={`code-${blockIdx}`}
+        className="my-1.5 overflow-x-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-primary)] p-2.5 font-mono text-[12px] leading-relaxed text-[var(--text-primary)]"
+      >
+        <code>{codeBody}</code>
+      </pre>
+    );
+    lastIndex = match.index + match[0].length;
+    blockIdx += 1;
+  }
+
+  if (lastIndex < text.length) {
+    nodes.push(...renderSafeInlineTokens(text.slice(lastIndex), `t${blockIdx}`));
+  }
+
+  return nodes;
+}
+
 export function ChatPanel({
   roomId,
   roomName,
@@ -119,6 +169,8 @@ export function ChatPanel({
   participants,
   messages,
   loading,
+  aiThinkingBy,
+  onAiThinkingChange,
   onMessagesChange,
   onBroadcastDelta,
   onRefresh,
@@ -126,6 +178,7 @@ export function ChatPanel({
 }: ChatPanelProps) {
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
 
   const [input, setInput] = useState('');
   const [replyTo, setReplyTo] = useState<ChatMessageItem | null>(null);
@@ -140,7 +193,7 @@ export function ChatPanel({
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length]);
+  }, [messages.length, aiThinkingBy]);
 
   useEffect(() => {
     return () => {
@@ -150,10 +203,53 @@ export function ChatPanel({
 
   const mentionMatch = input.match(/(?:^|\s)@([^\s@]*)$/);
   const mentionQuery = mentionMatch ? mentionMatch[1].toLowerCase() : null;
+  const showAiSuggestion =
+    mentionQuery !== null && ('ai'.startsWith(mentionQuery) || 'troly'.startsWith(mentionQuery));
   const mentionSuggestions =
     mentionQuery !== null
       ? participants.filter((p) => p.display_name.toLowerCase().includes(mentionQuery))
       : [];
+
+  const invokeRoomAi = async (messageId: string, promptText: string) => {
+    onAiThinkingChange(selfDisplayName);
+    onBroadcastDelta({ type: 'ai-thinking', active: true, askerName: selfDisplayName });
+    try {
+      const res = await fetch(`/api/rooms/${roomId}/ai`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messageId, prompt: promptText }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.message) {
+        onNotify(data.error || 'Trợ lý AI hiện chưa phản hồi được.', 'error');
+        return;
+      }
+
+      const aiMsg: ChatMessageItem = data.message;
+      onMessagesChange((prev) =>
+        prev.some((m) => m.id === aiMsg.id) ? prev : [...prev, aiMsg]
+      );
+      onBroadcastDelta({
+        type: 'created',
+        messageId: aiMsg.id,
+        senderId: 'withvu-ai',
+        message: aiMsg,
+      });
+    } catch {
+      onNotify('Không thể kết nối Trợ lý AI lúc này.', 'error');
+    } finally {
+      onAiThinkingChange(null);
+      onBroadcastDelta({ type: 'ai-thinking', active: false });
+    }
+  };
+
+  const handleQuickAiPrefix = () => {
+    setInput((prev) => {
+      if (HAS_AI_MENTION.test(prev)) return prev;
+      return prev.trim().length > 0 ? `@AI ${prev}` : '@AI ';
+    });
+    inputRef.current?.focus();
+  };
 
   const selectImageFile = (file: File) => {
     if (!ALLOWED_IMAGE_TYPES.includes(file.type)) {
@@ -269,6 +365,10 @@ export function ChatPanel({
           senderId: selfUserId,
           message: saved,
         });
+
+        if (HAS_AI_MENTION.test(trimmed)) {
+          void invokeRoomAi(saved.id, trimmed);
+        }
       } catch {
         onMessagesChange((prev) => prev.filter((m) => m.id !== tempId));
         onNotify('Không thể kết nối máy chủ để gửi tin nhắn.', 'error');
@@ -312,6 +412,10 @@ export function ChatPanel({
         setReplyTo(null);
         clearPendingImage();
         setShowEmojiPicker(false);
+
+        if (trimmed && HAS_AI_MENTION.test(trimmed)) {
+          void invokeRoomAi(saved.id, trimmed);
+        }
       } catch {
         onNotify('Không thể kết nối máy chủ để gửi ảnh.', 'error');
       } finally {
@@ -377,8 +481,8 @@ export function ChatPanel({
   };
 
   const handleToggleReaction = async (msg: ChatMessageItem, emoji: string) => {
-    // Disallow reacting to own message
-    if (msg.sender_id === selfUserId || msg.id.startsWith('optimistic-')) return;
+    // Disallow reacting to own normal message (allow reacting to @AI replies)
+    if ((!msg.is_ai && msg.sender_id === selfUserId) || msg.id.startsWith('optimistic-')) return;
 
     // Optimistic toggle with reactor display_name included
     const buildOptimisticReactions = (current: MessageReactionSummary[]): MessageReactionSummary[] => {
@@ -463,8 +567,9 @@ export function ChatPanel({
     <div className="flex min-h-0 flex-1 flex-col">
       {/* Ephemeral notice */}
       <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-primary)]/60 px-3.5 py-2 text-[11px] text-[var(--text-secondary)]">
-        Tin nhắn và ảnh trong <strong className="text-[var(--text-primary)]">{roomName}</strong> sẽ
-        tự xóa sạch khi người cuối cùng rời phòng.
+        Tin nhắn trong <strong className="text-[var(--text-primary)]">{roomName}</strong> tự xóa
+        khi phòng trống. Gõ <strong className="text-[#F97316]">@AI</strong> (kèm ảnh nếu cần) để
+        hỏi Trợ lý AI chung cho cả phòng.
       </div>
 
       {/* Messages feed */}
@@ -480,25 +585,47 @@ export function ChatPanel({
           </div>
         ) : (
           messages.map((msg) => {
-            const isOwn = msg.sender_id === selfUserId;
+            const isAi = Boolean(msg.is_ai);
+            const isOwn = !isAi && msg.sender_id === selfUserId;
+            const canRevoke = msg.sender_id === selfUserId;
+            const canReact = isAi || !isOwn;
             return (
               <div
                 key={msg.id}
-                className="group rounded-xl p-1.5 transition-colors hover:bg-[var(--bg-elevated)]/60"
+                className={`group rounded-xl p-1.5 transition-colors ${
+                  isAi && !msg.is_revoked
+                    ? 'border border-[#F97316]/30 bg-[#F97316]/[0.06] p-2'
+                    : 'hover:bg-[var(--bg-elevated)]/60'
+                }`}
               >
                 <div className="flex items-start gap-2.5">
-                  <Avatar
-                    src={msg.sender_avatar_url}
-                    name={msg.sender_name}
-                    size="sm"
-                    className="mt-0.5"
-                  />
+                  {isAi ? (
+                    <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#F97316] to-amber-500 text-white shadow-sm">
+                      <Sparkles className="h-4 w-4" />
+                    </div>
+                  ) : (
+                    <Avatar
+                      src={msg.sender_avatar_url}
+                      name={msg.sender_name}
+                      size="sm"
+                      className="mt-0.5"
+                    />
+                  )}
                   <div className="min-w-0 flex-1">
                     <div className="flex items-baseline justify-between gap-2">
-                      <div className="flex min-w-0 items-baseline gap-1.5">
-                        <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span
+                          className={`truncate text-xs font-semibold ${
+                            isAi ? 'text-[#F97316]' : 'text-[var(--text-primary)]'
+                          }`}
+                        >
                           {msg.sender_name}
                         </span>
+                        {isAi && (
+                          <span className="shrink-0 rounded bg-[#F97316]/20 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-[#F97316]">
+                            Gemini
+                          </span>
+                        )}
                         <span className="shrink-0 text-[10px] text-[var(--text-secondary)]">
                           {formatTime(msg.created_at)}
                         </span>
@@ -544,7 +671,7 @@ export function ChatPanel({
                               <Pencil className="h-3.5 w-3.5" />
                             </button>
                           )}
-                          {isOwn && (
+                          {canRevoke && (
                             <button
                               type="button"
                               onClick={() => {
@@ -633,8 +760,8 @@ export function ChatPanel({
                       </>
                     )}
 
-                    {/* Reactions with delayed hover tooltip listing reactors; self-reactions disabled */}
-                    {!msg.is_revoked && (msg.reactions.length > 0 || !isOwn) && (
+                    {/* Reactions with delayed hover tooltip listing reactors; self-reactions disabled on normal msgs */}
+                    {!msg.is_revoked && (msg.reactions.length > 0 || canReact) && (
                       <div className="mt-1.5 flex flex-wrap items-center gap-1">
                         {msg.reactions.map((r) => {
                           const reactorNames = r.users.map((u) => u.display_name);
@@ -642,9 +769,9 @@ export function ChatPanel({
                             <div key={r.emoji} className="group/react relative">
                               <button
                                 type="button"
-                                disabled={isOwn}
+                                disabled={!canReact}
                                 onClick={() => {
-                                  if (!isOwn) void handleToggleReaction(msg, r.emoji);
+                                  if (canReact) void handleToggleReaction(msg, r.emoji);
                                 }}
                                 title={
                                   reactorNames.length > 0
@@ -656,7 +783,7 @@ export function ChatPanel({
                                     ? 'border-[#F97316] bg-[#F97316]/15 text-[#F97316]'
                                     : 'border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--text-secondary)]'
                                 } ${
-                                  isOwn
+                                  !canReact
                                     ? 'cursor-default'
                                     : 'hover:border-[#F97316]/60'
                                 }`}
@@ -684,8 +811,8 @@ export function ChatPanel({
                           );
                         })}
 
-                        {/* Quick-reaction bar only shown on OTHER people's messages */}
-                        {!isOwn && (
+                        {/* Quick-reaction bar shown on other users' & AI messages */}
+                        {canReact && (
                           <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
                             {REACTION_EMOJIS.map((em) => (
                               <button
@@ -709,13 +836,39 @@ export function ChatPanel({
             );
           })
         )}
+        {aiThinkingBy && (
+          <div className="flex items-center gap-2.5 rounded-xl border border-[#F97316]/30 bg-[#F97316]/[0.06] px-3 py-2 text-xs text-[var(--text-secondary)]">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#F97316] to-amber-500 text-white">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            </div>
+            <span>
+              <strong className="text-[#F97316]">Trợ lý AI</strong> đang phân tích câu hỏi của{' '}
+              <strong className="text-[var(--text-primary)]">{aiThinkingBy}</strong>...
+            </span>
+          </div>
+        )}
         <div ref={bottomRef} />
       </div>
 
       {/* Composer area */}
       <div className="relative border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
-        {mentionSuggestions.length > 0 && (
-          <div className="absolute bottom-full left-3 right-3 mb-1.5 max-h-40 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-xl">
+        {(showAiSuggestion || mentionSuggestions.length > 0) && (
+          <div className="absolute bottom-full left-3 right-3 mb-1.5 max-h-44 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-xl">
+            {showAiSuggestion && (
+              <button
+                type="button"
+                onClick={() => handleInsertMention('AI')}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[#F97316]/15"
+              >
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#F97316] to-amber-500 text-white">
+                  <Sparkles className="h-3 w-3" />
+                </span>
+                <span className="font-semibold text-[#F97316]">@AI</span>
+                <span className="truncate text-[11px] text-[var(--text-secondary)]">
+                  Trợ lý Gemini (hỏi đáp, sửa code, đọc ảnh)
+                </span>
+              </button>
+            )}
             {mentionSuggestions.map((p) => (
               <button
                 key={p.user_id}
@@ -816,13 +969,24 @@ export function ChatPanel({
             <Smile className="h-4 w-4" />
           </button>
 
+          <button
+            type="button"
+            onClick={handleQuickAiPrefix}
+            title="Hỏi Trợ lý @AI (hỗ trợ cả văn bản và ảnh)"
+            aria-label="Hỏi Trợ lý AI"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[#F97316]/40 bg-[#F97316]/10 text-[#F97316] transition-colors hover:bg-[#F97316] hover:text-white"
+          >
+            <Sparkles className="h-4 w-4" />
+          </button>
+
           <input
+            ref={inputRef}
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onPaste={handlePaste}
             maxLength={2000}
-            placeholder="Nhắn tin, @nhắc tên hoặc Ctrl+V ảnh..."
+            placeholder="Nhắn tin, @AI hỏi trợ lý hoặc Ctrl+V ảnh..."
             className="min-h-[40px] min-w-0 flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-3 text-sm text-[var(--text-primary)] outline-none focus:border-[#F97316]"
           />
 

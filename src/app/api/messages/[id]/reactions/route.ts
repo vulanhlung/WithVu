@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { requireApprovedUser } from '@/lib/supabase/require-auth';
 import { createAdminSupabaseClient } from '@/lib/supabase/admin';
 import { fetchMessageReactions, isUserInRoom } from '@/lib/chat/queries';
+import { isAiMessageContent } from '@/lib/ai/gemini';
 import { broadcastChannelEvent } from '@/lib/supabase/realtime-server';
 
 const reactionSchema = z.object({
@@ -28,7 +29,7 @@ export async function POST(
     const admin = createAdminSupabaseClient();
     const { data: msg } = await admin
       .from('messages')
-      .select('id, room_id, sender_id, is_revoked')
+      .select('id, room_id, sender_id, content, is_revoked')
       .eq('id', messageId)
       .maybeSingle();
 
@@ -39,8 +40,9 @@ export async function POST(
       );
     }
 
-    // Disallow self-reactions on own messages
-    if (msg.sender_id === guard.profile.id) {
+    // Disallow self-reactions on own normal messages (anyone may react to @AI replies)
+    const isAi = isAiMessageContent(msg.content);
+    if (!isAi && msg.sender_id === guard.profile.id) {
       return NextResponse.json(
         { error: 'Bạn không thể tự thả cảm xúc vào tin nhắn của chính mình.' },
         { status: 400 }

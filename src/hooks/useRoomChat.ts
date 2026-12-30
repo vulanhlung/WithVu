@@ -15,7 +15,8 @@ export type ChatDeltaEvent =
       messageId: string;
       senderId: string;
       reactions: MessageReactionSummary[];
-    };
+    }
+  | { type: 'ai-thinking'; active: boolean; askerName?: string };
 
 interface UseRoomChatOptions {
   roomId: string | null;
@@ -43,6 +44,7 @@ export function useRoomChat({
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
+  const [aiThinkingBy, setAiThinkingBy] = useState<string | null>(null);
 
   const channelRef = useRef<RealtimeChannel | null>(null);
   const chatOpenRef = useRef(chatOpen);
@@ -82,6 +84,7 @@ export function useRoomChat({
     if (!roomId) {
       setMessages([]);
       setUnreadCount(0);
+      setAiThinkingBy(null);
       channelRef.current = null;
       return;
     }
@@ -89,6 +92,7 @@ export function useRoomChat({
     let cancelled = false;
     setLoading(true);
     setUnreadCount(0);
+    setAiThinkingBy(null);
 
     void refreshMessages(roomId).finally(() => {
       if (!cancelled) setLoading(false);
@@ -105,8 +109,16 @@ export function useRoomChat({
         if (cancelled || !payload || typeof payload !== 'object') return;
         const delta = payload as Partial<ChatDeltaEvent>;
 
+        if (delta.type === 'ai-thinking') {
+          setAiThinkingBy(delta.active ? (delta.askerName || 'Thành viên') : null);
+          return;
+        }
+
         if (delta.type === 'created' && delta.message) {
           const incoming = delta.message;
+          if (incoming.is_ai) {
+            setAiThinkingBy(null);
+          }
           setMessages((prev) => {
             if (prev.some((m) => m.id === incoming.id)) return prev;
             return [...prev, incoming];
@@ -168,6 +180,8 @@ export function useRoomChat({
     setMessages,
     loading,
     unreadCount,
+    aiThinkingBy,
+    setAiThinkingBy,
     broadcastChatDelta,
     refreshMessages: () => {
       if (roomId) void refreshMessages(roomId);

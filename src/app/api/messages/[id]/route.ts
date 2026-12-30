@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { requireApprovedUser } from '@/lib/supabase/require-auth';
 import { createAdminSupabaseClient } from '@/lib/supabase/admin';
 import { isUserInRoom } from '@/lib/chat/queries';
+import { isAiMessageContent, stripAiMessagePrefix } from '@/lib/ai/gemini';
 import { broadcastChannelEvent } from '@/lib/supabase/realtime-server';
 
 const editSchema = z.object({
@@ -36,12 +37,18 @@ export async function PATCH(
     const admin = createAdminSupabaseClient();
     const { data: existing } = await admin
       .from('messages')
-      .select('id, room_id, sender_id, is_revoked')
+      .select('id, room_id, sender_id, content, is_revoked')
       .eq('id', messageId)
       .maybeSingle();
 
     if (!existing) {
       return NextResponse.json({ error: 'Không tìm thấy tin nhắn.' }, { status: 404 });
+    }
+    if (isAiMessageContent(existing.content)) {
+      return NextResponse.json(
+        { error: 'Không thể chỉnh sửa tin nhắn của Trợ lý AI.' },
+        { status: 400 }
+      );
     }
     if (existing.sender_id !== guard.profile.id) {
       return NextResponse.json(
@@ -61,10 +68,13 @@ export async function PATCH(
       return NextResponse.json({ error: 'Bạn không còn ở trong phòng này.' }, { status: 403 });
     }
 
+    const sanitizedContent =
+      stripAiMessagePrefix(parsed.data.content)?.trim() || parsed.data.content;
+
     const { error } = await admin
       .from('messages')
       .update({
-        content: parsed.data.content,
+        content: sanitizedContent,
         is_edited: true,
       })
       .eq('id', messageId);

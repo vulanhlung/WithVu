@@ -33,6 +33,7 @@ import { SecretCodeModal } from '@/components/rooms/SecretCodeModal';
 import { useWorkspaceRealtime } from '@/hooks/useWorkspaceRealtime';
 import { useRoomCall } from '@/hooks/useRoomCall';
 import { useRoomChat } from '@/hooks/useRoomChat';
+import { useLiveCaptions } from '@/hooks/useLiveCaptions';
 import { soundEffects } from '@/lib/sound/sound-effects';
 import { createClient } from '@/lib/supabase/client';
 import type {
@@ -213,12 +214,23 @@ export function WorkspaceShell({
     onNotify: showToast,
   });
 
-  // Live ephemeral chat + unread count + sound alerts (Sprint 5)
+  // Live ephemeral chat + unread count + sound alerts (Sprint 5 & AI-3 @AI)
   const chat = useRoomChat({
     roomId: currentRoomId,
     selfUserId: profile.id,
     chatOpen: rightPanel === 'chat',
     deafened: call.deafened,
+  });
+
+  // Live Captions via Web Speech API + Realtime Broadcast (AI-6 — 0 VND)
+  const captions = useLiveCaptions({
+    roomId: currentRoomId,
+    roomName: activeRoom?.name ?? null,
+    selfUserId: profile.id,
+    selfDisplayName: profile.display_name,
+    micEnabled: call.micEnabled,
+    deafened: call.deafened,
+    onNotify: showToast,
   });
 
   const handleJoinRoom = async (room: RoomWithParticipants) => {
@@ -735,6 +747,15 @@ export function WorkspaceShell({
               onChangeScreenPreset={(preset) => {
                 void call.setScreenSharePreset(preset);
               }}
+              captionsEnabled={captions.enabled}
+              captionsLanguage={captions.language}
+              captionsSpeechSupported={captions.speechSupported}
+              captionsListening={captions.listening}
+              captionLines={captions.activeLines}
+              captionTranscriptCount={captions.transcriptCount}
+              onChangeCaptionsLanguage={captions.setLanguage}
+              onDownloadTranscript={captions.downloadTranscript}
+              onCloseCaptions={captions.toggleCaptions}
               onWatchScreen={call.watchScreen}
               onReconnectPeer={call.reconnectPeer}
               onNotify={showToast}
@@ -747,6 +768,7 @@ export function WorkspaceShell({
               cameraBusy={call.cameraBusy}
               screenSharing={call.screenSharing}
               screenBusy={call.screenBusy}
+              captionsEnabled={captions.enabled}
               leaving={leaving}
               connectionQuality={call.connectionQuality}
               onToggleMic={() => {
@@ -759,6 +781,7 @@ export function WorkspaceShell({
               onToggleScreenShare={() => {
                 void call.toggleScreenShare();
               }}
+              onToggleCaptions={captions.toggleCaptions}
               onLeave={() => {
                 void handleLeaveRoom();
               }}
@@ -830,6 +853,8 @@ export function WorkspaceShell({
               participants={activeRoom.participants}
               messages={chat.messages}
               loading={chat.loading}
+              aiThinkingBy={chat.aiThinkingBy}
+              onAiThinkingChange={chat.setAiThinkingBy}
               onMessagesChange={chat.setMessages}
               onBroadcastDelta={chat.broadcastChatDelta}
               onRefresh={chat.refreshMessages}
