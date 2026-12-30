@@ -1,6 +1,7 @@
 import type { RealtimeChannel } from '@supabase/supabase-js';
 import { getRtcConfiguration } from '@/lib/webrtc/ice-config';
 import type { ScreenSharePreset } from '@/lib/webrtc/media-controller';
+import type { ConnectionQualitySnapshot } from '@/lib/webrtc/stats-monitor';
 
 export interface PeerMediaFlags {
   micEnabled: boolean;
@@ -86,6 +87,40 @@ function createSessionId(): string {
 }
 
 /**
+ * Ensures Opus audio uses In-Band FEC + DTX + 48kbps voice target so speech stays clear
+ * even during 4G/Wi-Fi packet loss or jitter spikes.
+ */
+function enhanceOpusSdp(sdp: string | undefined): string | undefined {
+  if (!sdp) return sdp;
+  const opusMatch = sdp.match(/a=rtpmap:(\d+)\s+opus\/48000\/2/i);
+  if (!opusMatch) return sdp;
+  const payloadType = opusMatch[1];
+  const fmtpRegex = new RegExp(`(a=fmtp:${payloadType}\\s+[^\\r\\n]+)`, 'i');
+  const desiredParams = [
+    ['useinbandfec', '1'],
+    ['usedtx', '1'],
+    ['maxaveragebitrate', '48000'],
+  ];
+
+  if (fmtpRegex.test(sdp)) {
+    return sdp.replace(fmtpRegex, (line) => {
+      let updated = line;
+      for (const [key, val] of desiredParams) {
+        if (!new RegExp(`(?:^|[;\\s])${key}=`, 'i').test(updated)) {
+          updated += `;${key}=${val}`;
+        }
+      }
+      return updated;
+    });
+  }
+
+  return sdp.replace(
+    opusMatch[0],
+    `${opusMatch[0]}\r\na=fmtp:${payloadType} minptime=10;useinbandfec=1;usedtx=1;maxaveragebitrate=48000`
+  );
+}
+
+/**
  * WebRTC P2P Mesh manager using deterministic initial handshake + MDN Perfect Negotiation
  * over Supabase Realtime Broadcast.
  *
@@ -120,6 +155,7 @@ export class PeerManager {
   private localScreenStream: MediaStream | null = null;
   private localScreenTrack: MediaStreamTrack | null = null;
   private localScreenPreset: ScreenSharePreset = 'detail';
+  private networkTier: 'good' | 'fair' | 'poor' = 'good';
   private localFlags: PeerMediaFlags = { ...DEFAULT_FLAGS };
   private destroyed = false;
 
@@ -478,7 +514,10 @@ export class PeerManager {
         }
 
         entry.isSettingRemoteAnswerPending = description.type === 'answer';
-        await entry.pc.setRemoteDescription(description);
+        const enhancedDescription: RTCSessionDescriptionInit = description.sdp
+          ? { type: description.type, sdp: enhanceOpusSdp(description.sdp) }
+          : description;
+        await entry.pc.setRemoteDescription(enhancedDescription);
         entry.isSettingRemoteAnswerPending = false;
 
         // Flush any ICE candidates that arrived while remoteDescription was null/pending
@@ -496,6 +535,7 @@ export class PeerManager {
         }
 
         if (entry.pc.signalingState === 'stable') {
+          void this.applyAudioSenderPriority(entry);
           void this.applyScreenSenderParameters(entry);
           this.applyAdaptiveCameraBitrate();
           if (entry.renegotiateAfterStable || this.hasUnnegotiatedTracks(entry)) {
@@ -734,6 +774,7 @@ export class PeerManager {
           window.clearTimeout(entry.iceRestartTimer);
           entry.iceRestartTimer = null;
         }
+        void this.applyAudioSenderPriority(entry);
         void this.applyScreenSenderParameters(entry);
         this.applyAdaptiveCameraBitrate();
         if (!entry.syncedOnConnect) {
@@ -924,24 +965,96 @@ export class PeerManager {
     }
   }
 
+  /**
+   * Congestion-aware Voice-First QoS: dynamically throttles camera bitrate/resolution
+   * when RTT or packet loss spikes (eliminating 90ms -> 400ms upload bufferbloat) so voice stays clear.
+   */
+  adaptToNetworkQuality(snapshot: ConnectionQualitySnapshot): void {
+    if (snapshot.peerCount === 0) {
+      this.networkTier = 'good';
+      return;
+    }
+
+    const rtt = snapshot.rttMs ?? 0;
+    const loss = snapshot.packetLossPct ?? 0;
+
+    let nextTier = this.networkTier;
+    if (rtt >= 240 || loss >= 5) {
+      nextTier = 'poor';
+    } else if (rtt >= 130 || loss >= 2) {
+      nextTier = 'fair';
+    } else if (rtt > 0 && rtt < 110 && loss < 1.5) {
+      nextTier = 'good';
+    }
+
+    if (nextTier !== this.networkTier) {
+      this.networkTier = nextTier;
+      this.applyAdaptiveCameraBitrate();
+    }
+  }
+
+  private async applyAudioSenderPriority(entry: PeerEntry): Promise<void> {
+    const sender = entry.audioSender;
+    if (!sender || !this.localAudioTrack) return;
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) return;
+      params.encodings[0].maxBitrate = 48_000;
+      params.encodings[0].priority = 'high';
+      try {
+        await sender.setParameters(params);
+      } catch {
+        const fallback = sender.getParameters();
+        if (fallback.encodings && fallback.encodings.length > 0) {
+          fallback.encodings[0].maxBitrate = 48_000;
+          await sender.setParameters(fallback).catch(() => {});
+        }
+      }
+    } catch {
+      // Ignore before negotiation completes
+    }
+  }
+
   private applyAdaptiveCameraBitrate(): void {
     const peerCount = this.peers.size;
     if (peerCount === 0) return;
 
-    const maxBitrate =
-      peerCount <= 2 ? 1_400_000 : peerCount === 3 ? 1_000_000 : 750_000;
+    // Conservative base camera bitrate avoids ISP router bufferbloat while keeping 720p sharp;
+    // drops smoothly under congestion so Voice ALWAYS has priority.
+    let maxBitrate =
+      peerCount <= 2 ? 950_000 : peerCount === 3 ? 750_000 : 550_000;
+    let maxFramerate = 30;
+    let scaleDown = 1;
+
+    if (this.networkTier === 'fair') {
+      maxBitrate = Math.min(maxBitrate, 450_000);
+      maxFramerate = 24;
+      scaleDown = 1.5;
+    } else if (this.networkTier === 'poor') {
+      maxBitrate = Math.min(maxBitrate, 220_000);
+      maxFramerate = 15;
+      scaleDown = 2;
+    }
 
     for (const entry of this.peers.values()) {
       const sender = entry.cameraSender;
       if (!sender || !this.localCameraTrack) continue;
       try {
         const params = sender.getParameters();
-        if (!params.encodings || params.encodings.length === 0) {
-          params.encodings = [{}];
-        }
+        if (!params.encodings || params.encodings.length === 0) continue;
+        params.degradationPreference = 'balanced';
         params.encodings[0].maxBitrate = maxBitrate;
-        params.encodings[0].maxFramerate = 30;
-        void sender.setParameters(params).catch(() => {});
+        params.encodings[0].maxFramerate = maxFramerate;
+        params.encodings[0].scaleResolutionDownBy = scaleDown;
+        params.encodings[0].priority = 'low';
+        void sender.setParameters(params).catch(() => {
+          const fallback = sender.getParameters();
+          if (fallback.encodings && fallback.encodings.length > 0) {
+            fallback.encodings[0].maxBitrate = maxBitrate;
+            fallback.encodings[0].maxFramerate = maxFramerate;
+            void sender.setParameters(fallback).catch(() => {});
+          }
+        });
       } catch {
         // Ignore before negotiation completes
       }

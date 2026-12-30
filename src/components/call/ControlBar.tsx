@@ -66,10 +66,16 @@ export function ControlBar({
         : { label: 'Kết nối tốt', color: 'text-emerald-400', Icon: SignalHigh };
 
   const QualityIcon = qualityMeta.Icon;
+  const routeLabel =
+    connectionQuality.routeType === 'direct'
+      ? `P2P trực tiếp (${connectionQuality.protocol.toUpperCase()})`
+      : connectionQuality.routeType === 'relay'
+        ? `Trạm TURN (${connectionQuality.protocol.toUpperCase()})`
+        : 'Đang đo đường truyền';
   const qualityTitle =
     connectionQuality.peerCount === 0
       ? 'Đang chờ thành viên khác tham gia phòng'
-      : `${qualityMeta.label} • RTT: ${connectionQuality.rttMs ?? '--'} ms • Mất gói: ${connectionQuality.packetLossPct ?? 0}%`;
+      : `${qualityMeta.label} • ${routeLabel} • RTT: ${connectionQuality.rttMs ?? '--'} ms • Mất gói: ${connectionQuality.packetLossPct ?? 0}%`;
 
   return (
     <div

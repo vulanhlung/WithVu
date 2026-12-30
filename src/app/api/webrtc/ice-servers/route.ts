@@ -138,6 +138,7 @@ async function fetchTurnixTurnServers(
       body: JSON.stringify({
         initiator_client: userId,
         ttl: 3600,
+        preferred_region: process.env.TURNIX_REGION?.trim() || 'singapore',
       }),
       cache: 'no-store',
       signal: controller.signal,
@@ -157,10 +158,27 @@ async function fetchTurnixTurnServers(
         ? data.ice_servers
         : [];
 
-    return rawList.filter(
-      (item): item is RTCIceServer =>
-        Boolean(item && typeof item === 'object' && 'urls' in item)
-    );
+    return rawList
+      .filter(
+        (item): item is RTCIceServer =>
+          Boolean(item && typeof item === 'object' && 'urls' in item)
+      )
+      .map((item) => {
+        if (!Array.isArray(item.urls)) return item;
+        // Prefer UDP over TCP to avoid TCP head-of-line blocking audio stalls
+        const sortedUrls = [...item.urls].sort((a, b) => {
+          const score = (u: string) => {
+            const lower = u.toLowerCase();
+            if (lower.startsWith('stun:')) return 0;
+            if (lower.includes('transport=udp') || (!lower.includes('transport=tcp') && lower.startsWith('turn:'))) {
+              return 1;
+            }
+            return 2;
+          };
+          return score(a) - score(b);
+        });
+        return { ...item, urls: sortedUrls };
+      });
   } catch {
     clearTimeout(timeout);
     return [];

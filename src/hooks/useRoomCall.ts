@@ -32,6 +32,8 @@ const IDLE_QUALITY: ConnectionQualitySnapshot = {
   rttMs: null,
   packetLossPct: null,
   peerCount: 0,
+  routeType: 'unknown',
+  protocol: 'unknown',
 };
 
 export function useRoomCall({
@@ -216,6 +218,7 @@ export function useRoomCall({
       );
       if (!cancelled) {
         setConnectionQuality(snapshot);
+        peerManagerRef.current.adaptToNetworkQuality(snapshot);
       }
     }, 3000);
 
