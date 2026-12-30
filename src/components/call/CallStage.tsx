@@ -1,7 +1,15 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { LayoutGrid, Sparkles, Monitor, Maximize, Minimize, RotateCcw } from 'lucide-react';
+import {
+  LayoutGrid,
+  Sparkles,
+  Monitor,
+  Maximize,
+  Minimize,
+  RotateCcw,
+  Download,
+} from 'lucide-react';
 import { ParticipantTile } from '@/components/call/ParticipantTile';
 import { ScreenShareStage } from '@/components/call/ScreenShareStage';
 import { RemoteAudioPlayer } from '@/components/call/RemoteAudioPlayer';
@@ -33,7 +41,8 @@ interface CallStageProps {
   hasTurn: boolean;
   screenSharePreset: ScreenSharePreset;
   onChangeScreenPreset: (preset: ScreenSharePreset) => void;
-  captionsEnabled: boolean;
+  captionsVisible: boolean;
+  aiMemoryEnabled: boolean;
   captionsLanguage: CaptionLanguage;
   captionsEngine: CaptionEngine;
   captionsStatus: CaptionStatus;
@@ -42,6 +51,7 @@ interface CallStageProps {
   onChangeCaptionsLanguage: (lang: CaptionLanguage) => void;
   onDownloadTranscript: () => void;
   onCloseCaptions: () => void;
+  onToggleAiMemory: () => void;
   onWatchScreen: (userId: string | null) => void;
   onReconnectPeer: (userId: string) => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
@@ -69,7 +79,8 @@ export function CallStage({
   hasTurn,
   screenSharePreset,
   onChangeScreenPreset,
-  captionsEnabled,
+  captionsVisible,
+  aiMemoryEnabled,
   captionsLanguage,
   captionsEngine,
   captionsStatus,
@@ -78,6 +89,7 @@ export function CallStage({
   onChangeCaptionsLanguage,
   onDownloadTranscript,
   onCloseCaptions,
+  onToggleAiMemory,
   onWatchScreen,
   onReconnectPeer,
   onNotify,
@@ -267,8 +279,45 @@ export function CallStage({
           )}
         </div>
 
-        {/* Active screen shares switcher (choose 1 stream at a time) + Fullscreen */}
+        {/* Active screen shares switcher + silent AI memory pill + Fullscreen */}
         <div className="flex flex-wrap items-center gap-1.5">
+          {aiMemoryEnabled && !captionsVisible && (
+            <div className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[#F97316]/45 bg-[#F97316]/10 px-2.5 text-xs text-[#F97316]">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  captionsStatus === 'listening'
+                    ? 'animate-pulse bg-emerald-400'
+                    : captionsStatus === 'sleeping'
+                      ? 'bg-amber-400'
+                      : 'bg-slate-400'
+                }`}
+              />
+              <span className="font-semibold">
+                {captionsStatus === 'sleeping'
+                  ? 'AI ghi nhớ (nghỉ • 0đ)'
+                  : 'AI đang ghi nhớ buổi gọi'}
+              </span>
+              {captionTranscriptCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onDownloadTranscript}
+                  title={`Tải bản ghi (${captionTranscriptCount} câu)`}
+                  className="inline-flex items-center gap-1 rounded-md bg-[#F97316]/20 px-1.5 py-0.5 text-[10px] font-semibold hover:bg-[#F97316] hover:text-white"
+                >
+                  <Download className="h-3 w-3" />
+                  <span>{captionTranscriptCount}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onToggleAiMemory}
+                title="Tắt AI ghi nhớ toàn buổi"
+                className="ml-0.5 rounded px-1 text-[10px] hover:bg-[#F97316]/25"
+              >
+                Tắt
+              </button>
+            </div>
+          )}
           {screenSharing && (
             <div
               title="Chế độ chất lượng màn hình bạn đang phát"
@@ -371,9 +420,9 @@ export function CallStage({
           </div>
         </div>
       )}
-      {/* Live Captions floating subtitle overlay (AI-6: Deepgram Nova-3 + Web Speech fallback) */}
+      {/* Live Captions floating subtitle overlay (shown ONLY when CC overlay is toggled on) */}
       <LiveCaptionsOverlay
-        enabled={captionsEnabled}
+        enabled={captionsVisible}
         language={captionsLanguage}
         engine={captionsEngine}
         status={captionsStatus}

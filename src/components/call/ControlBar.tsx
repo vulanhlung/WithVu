@@ -10,6 +10,7 @@ import {
   MonitorUp,
   MonitorOff,
   Captions,
+  Sparkles,
   PhoneOff,
   Loader2,
   SignalHigh,
@@ -25,7 +26,8 @@ interface ControlBarProps {
   cameraBusy: boolean;
   screenSharing: boolean;
   screenBusy: boolean;
-  captionsEnabled: boolean;
+  captionsVisible: boolean;
+  aiMemoryEnabled: boolean;
   leaving: boolean;
   connectionQuality: ConnectionQualitySnapshot;
   onToggleMic: () => void;
@@ -33,6 +35,7 @@ interface ControlBarProps {
   onToggleCamera: () => void;
   onToggleScreenShare: () => void;
   onToggleCaptions: () => void;
+  onToggleAiMemory: () => void;
   onLeave: () => void;
 }
 
@@ -43,7 +46,8 @@ export function ControlBar({
   cameraBusy,
   screenSharing,
   screenBusy,
-  captionsEnabled,
+  captionsVisible,
+  aiMemoryEnabled,
   leaving,
   connectionQuality,
   onToggleMic,
@@ -51,6 +55,7 @@ export function ControlBar({
   onToggleCamera,
   onToggleScreenShare,
   onToggleCaptions,
+  onToggleAiMemory,
   onLeave,
 }: ControlBarProps) {
   const qualityMeta =
@@ -160,14 +165,33 @@ export function ControlBar({
         )}
       </button>
 
-      {/* Live Captions toggle (AI-6) */}
+      {/* Full-Session Background AI Memory toggle (Solution 2 — runs silently without subtitle bar) */}
+      <button
+        type="button"
+        onClick={onToggleAiMemory}
+        title={
+          aiMemoryEnabled
+            ? 'Đang bật AI ghi nhớ toàn buổi gọi (bấm để tắt)'
+            : 'Bật AI ghi nhớ toàn buổi gọi (chạy ngầm không hiện phụ đề)'
+        }
+        aria-label={aiMemoryEnabled ? 'Tắt AI ghi nhớ toàn buổi' : 'Bật AI ghi nhớ toàn buổi'}
+        className={`flex h-11 w-11 items-center justify-center rounded-xl border transition-all duration-150 ${
+          aiMemoryEnabled
+            ? 'border-[#F97316] bg-[#F97316] text-white hover:bg-[#EA580C]'
+            : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:border-[#F97316]'
+        }`}
+      >
+        <Sparkles className="h-5 w-5" />
+      </button>
+
+      {/* Live Captions display toggle (CC overlay) */}
       <button
         type="button"
         onClick={onToggleCaptions}
-        title={captionsEnabled ? 'Tắt phụ đề trực tiếp (CC)' : 'Bật phụ đề trực tiếp (CC)'}
-        aria-label={captionsEnabled ? 'Tắt phụ đề trực tiếp' : 'Bật phụ đề trực tiếp'}
+        title={captionsVisible ? 'Ẩn thanh phụ đề trực tiếp (CC)' : 'Hiện thanh phụ đề trực tiếp (CC)'}
+        aria-label={captionsVisible ? 'Ẩn phụ đề trực tiếp' : 'Hiện phụ đề trực tiếp'}
         className={`flex h-11 w-11 items-center justify-center rounded-xl border transition-all duration-150 ${
-          captionsEnabled
+          captionsVisible
             ? 'border-[#F97316] bg-[#F97316] text-white hover:bg-[#EA580C]'
             : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:border-[#F97316]'
         }`}

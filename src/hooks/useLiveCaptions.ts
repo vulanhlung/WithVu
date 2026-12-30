@@ -117,13 +117,16 @@ export function useLiveCaptions({
   localAudioTrack,
   onNotify,
 }: UseLiveCaptionsOptions) {
-  const [enabled, setEnabled] = useState(false);
+  const [captionsVisible, setCaptionsVisible] = useState(false);
+  const [aiMemoryEnabled, setAiMemoryEnabled] = useState(false);
   const [language, setLanguage] = useState<CaptionLanguage>('multi');
   const [engine, setEngine] = useState<CaptionEngine>('deepgram');
   const [status, setStatus] = useState<CaptionStatus>('off');
   const [forceFallback, setForceFallback] = useState(false);
   const [activeLines, setActiveLines] = useState<LiveCaptionLine[]>([]);
   const [transcriptLog, setTranscriptLog] = useState<LiveCaptionLine[]>([]);
+
+  const transcribingActive = captionsVisible || aiMemoryEnabled;
 
   const channelRef = useRef<RealtimeChannel | null>(null);
   const streamerRef = useRef<DeepgramCaptionStreamer | null>(null);
@@ -134,13 +137,13 @@ export function useLiveCaptions({
   const lastInterimSentAtRef = useRef(0);
   const currentUtteranceIdRef = useRef(`utt-${Date.now()}`);
 
-  const enabledRef = useRef(enabled);
+  const transcribingActiveRef = useRef(transcribingActive);
   const micEnabledRef = useRef(micEnabled);
   const deafenedRef = useRef(deafened);
   const displayNameRef = useRef(selfDisplayName);
   const notifyRef = useRef(onNotify);
 
-  enabledRef.current = enabled;
+  transcribingActiveRef.current = transcribingActive;
   micEnabledRef.current = micEnabled;
   deafenedRef.current = deafened;
   displayNameRef.current = selfDisplayName;
@@ -242,7 +245,7 @@ export function useLiveCaptions({
 
   // Expire stale floating subtitle lines after 7.5s of silence
   useEffect(() => {
-    if (!enabled) return;
+    if (!captionsVisible) return;
     const timer = window.setInterval(() => {
       const cutoff = Date.now() - CAPTION_TTL_MS;
       setActiveLines((prev) => {
@@ -251,12 +254,13 @@ export function useLiveCaptions({
       });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [enabled]);
+  }, [captionsVisible]);
 
   // Room-scoped Realtime channel for receiving & broadcasting live captions
   useEffect(() => {
     if (!roomId) {
-      setEnabled(false);
+      setCaptionsVisible(false);
+      setAiMemoryEnabled(false);
       setStatus('off');
       setForceFallback(false);
       setActiveLines([]);
@@ -340,7 +344,7 @@ export function useLiveCaptions({
       }
     };
 
-    if (!roomId || !enabled) {
+    if (!roomId || !transcribingActive) {
       cleanupAll();
       setStatus('off');
       return;
@@ -367,7 +371,12 @@ export function useLiveCaptions({
       const speechLang = language === 'en-US' ? 'en-US' : 'vi-VN';
 
       const startInstance = () => {
-        if (cancelled || !enabledRef.current || !micEnabledRef.current || deafenedRef.current) {
+        if (
+          cancelled ||
+          !transcribingActiveRef.current ||
+          !micEnabledRef.current ||
+          deafenedRef.current
+        ) {
           return;
         }
 
@@ -414,7 +423,12 @@ export function useLiveCaptions({
         };
 
         recognition.onend = () => {
-          if (cancelled || !enabledRef.current || !micEnabledRef.current || deafenedRef.current) {
+          if (
+            cancelled ||
+            !transcribingActiveRef.current ||
+            !micEnabledRef.current ||
+            deafenedRef.current
+          ) {
             return;
           }
           restartTimerRef.current = window.setTimeout(() => {
@@ -492,22 +506,39 @@ export function useLiveCaptions({
   }, [
     deafened,
     emitLocalTranscript,
-    enabled,
     forceFallback,
     language,
     localAudioTrack,
     micEnabled,
     roomId,
+    transcribingActive,
   ]);
 
   const toggleCaptions = useCallback(() => {
-    setEnabled((prev) => {
+    setCaptionsVisible((prev) => {
       const next = !prev;
       if (next) {
         setForceFallback(false);
-        notifyRef.current('Đã bật Phụ đề trực tiếp (CC).');
+        notifyRef.current('Đã bật hiển thị Phụ đề trực tiếp (CC).');
       } else {
         setActiveLines([]);
+      }
+      return next;
+    });
+  }, []);
+
+  const toggleAiMemory = useCallback(() => {
+    setAiMemoryEnabled((prev) => {
+      const next = !prev;
+      if (next) {
+        setForceFallback(false);
+        notifyRef.current(
+          'Đã bật AI ghi nhớ toàn buổi gọi (chạy ngầm không che màn hình, tự nghỉ sau 15s im lặng).'
+        );
+      } else {
+        notifyRef.current(
+          'Đã tắt AI ghi nhớ toàn buổi (vẫn giữ trí nhớ âm thanh 3–4 phút gần nhất miễn phí).'
+        );
       }
       return next;
     });
@@ -544,7 +575,9 @@ export function useLiveCaptions({
   }, [roomName, transcriptLog]);
 
   return {
-    enabled,
+    captionsVisible,
+    aiMemoryEnabled,
+    transcribingActive,
     language,
     setLanguage,
     engine,
@@ -553,6 +586,7 @@ export function useLiveCaptions({
     transcriptLog,
     transcriptCount: transcriptLog.length,
     toggleCaptions,
+    toggleAiMemory,
     downloadTranscript,
   };
 }

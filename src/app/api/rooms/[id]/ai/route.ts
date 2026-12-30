@@ -11,11 +11,20 @@ import {
   formatStoredAiContent,
   isAiMessageContent,
   stripAiMessagePrefix,
+  type GeminiAudioClip,
   type GeminiHistoryItem,
   type GeminiSpokenItem,
 } from '@/lib/ai/gemini';
 import { broadcastChannelEvent } from '@/lib/supabase/realtime-server';
 import type { ChatMessageItem, ReplyPreview } from '@/types/database';
+
+const ALLOWED_AUDIO_MIMES = new Set([
+  'audio/webm',
+  'audio/ogg',
+  'audio/mp4',
+  'audio/mpeg',
+  'audio/wav',
+]);
 
 const askAiSchema = z.object({
   messageId: z.string().uuid(),
@@ -29,6 +38,15 @@ const askAiSchema = z.object({
       })
     )
     .max(50)
+    .optional(),
+  audioClips: z
+    .array(
+      z.object({
+        mimeType: z.string().trim().max(40),
+        base64Data: z.string().min(20).max(3_600_000),
+      })
+    )
+    .max(4)
     .optional(),
 });
 
@@ -187,6 +205,17 @@ export async function POST(
 
     const spokenTranscript: GeminiSpokenItem[] = (parsed.data.spokenTranscript ?? []).slice(-40);
 
+    // Filter validated inline audio clips and enforce a strict 3.6MB total base64 cap
+    const audioClips: GeminiAudioClip[] = [];
+    let totalAudioChars = 0;
+    for (const clip of parsed.data.audioClips ?? []) {
+      const normalizedMime = clip.mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
+      if (!ALLOWED_AUDIO_MIMES.has(normalizedMime)) continue;
+      if (totalAudioChars + clip.base64Data.length > 3_600_000) continue;
+      audioClips.push({ mimeType: normalizedMime, base64Data: clip.base64Data });
+      totalAudioChars += clip.base64Data.length;
+    }
+
     const rawPrompt = (parsed.data.prompt ?? triggerMsg.content ?? '')
       .replace(/(^|\s)@ai\b[:,-]?/gi, ' ')
       .trim();
@@ -198,6 +227,7 @@ export async function POST(
       participants: participantNames,
       history,
       spokenTranscript,
+      audioClips,
       image: imagePayload,
     });
 

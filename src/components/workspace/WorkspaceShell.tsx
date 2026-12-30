@@ -34,6 +34,7 @@ import { useWorkspaceRealtime } from '@/hooks/useWorkspaceRealtime';
 import { useRoomCall } from '@/hooks/useRoomCall';
 import { useRoomChat } from '@/hooks/useRoomChat';
 import { useLiveCaptions } from '@/hooks/useLiveCaptions';
+import { useRollingAudioBuffer } from '@/hooks/useRollingAudioBuffer';
 import { soundEffects } from '@/lib/sound/sound-effects';
 import { createClient } from '@/lib/supabase/client';
 import type {
@@ -222,7 +223,7 @@ export function WorkspaceShell({
     deafened: call.deafened,
   });
 
-  // Live Captions: Deepgram Nova-3 Streaming (15s silence sleep) + smooth Web Speech fallback
+  // Solution 2: Background Full-Session AI Memory + CC overlay (Deepgram Nova-3 + Web Speech fallback)
   const captions = useLiveCaptions({
     roomId: currentRoomId,
     roomName: activeRoom?.name ?? null,
@@ -232,6 +233,13 @@ export function WorkspaceShell({
     deafened: call.deafened,
     localAudioTrack: call.localAudioTrack,
     onNotify: showToast,
+  });
+
+  // Solution 1 (Default): Local RAM rolling buffer of last 3–4 min call audio (0 VND, 0 Deepgram)
+  const rollingAudio = useRollingAudioBuffer({
+    roomId: currentRoomId,
+    localAudioTrack: call.localAudioTrack,
+    remotePeers: call.remotePeers,
   });
 
   const handleJoinRoom = async (room: RoomWithParticipants) => {
@@ -748,7 +756,8 @@ export function WorkspaceShell({
               onChangeScreenPreset={(preset) => {
                 void call.setScreenSharePreset(preset);
               }}
-              captionsEnabled={captions.enabled}
+              captionsVisible={captions.captionsVisible}
+              aiMemoryEnabled={captions.aiMemoryEnabled}
               captionsLanguage={captions.language}
               captionsEngine={captions.engine}
               captionsStatus={captions.status}
@@ -757,6 +766,7 @@ export function WorkspaceShell({
               onChangeCaptionsLanguage={captions.setLanguage}
               onDownloadTranscript={captions.downloadTranscript}
               onCloseCaptions={captions.toggleCaptions}
+              onToggleAiMemory={captions.toggleAiMemory}
               onWatchScreen={call.watchScreen}
               onReconnectPeer={call.reconnectPeer}
               onNotify={showToast}
@@ -769,7 +779,8 @@ export function WorkspaceShell({
               cameraBusy={call.cameraBusy}
               screenSharing={call.screenSharing}
               screenBusy={call.screenBusy}
-              captionsEnabled={captions.enabled}
+              captionsVisible={captions.captionsVisible}
+              aiMemoryEnabled={captions.aiMemoryEnabled}
               leaving={leaving}
               connectionQuality={call.connectionQuality}
               onToggleMic={() => {
@@ -783,6 +794,7 @@ export function WorkspaceShell({
                 void call.toggleScreenShare();
               }}
               onToggleCaptions={captions.toggleCaptions}
+              onToggleAiMemory={captions.toggleAiMemory}
               onLeave={() => {
                 void handleLeaveRoom();
               }}
@@ -854,6 +866,9 @@ export function WorkspaceShell({
               participants={activeRoom.participants}
               messages={chat.messages}
               spokenTranscript={captions.transcriptLog}
+              aiMemoryEnabled={captions.aiMemoryEnabled}
+              rollingAudioReady={rollingAudio.ready}
+              onCaptureRecentAudio={rollingAudio.captureRecentAudioClips}
               loading={chat.loading}
               aiThinkingBy={chat.aiThinkingBy}
               onAiThinkingChange={chat.setAiThinkingBy}

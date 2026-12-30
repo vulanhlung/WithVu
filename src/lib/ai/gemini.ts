@@ -66,6 +66,11 @@ export interface GeminiSpokenItem {
   time?: string;
 }
 
+export interface GeminiAudioClip {
+  mimeType: string;
+  base64Data: string;
+}
+
 export interface GeminiAskInput {
   roomName: string;
   askerName: string;
@@ -73,6 +78,7 @@ export interface GeminiAskInput {
   participants: string[];
   history: GeminiHistoryItem[];
   spokenTranscript: GeminiSpokenItem[];
+  audioClips?: GeminiAudioClip[];
   image?: {
     mimeType: string;
     base64Data: string;
@@ -114,17 +120,20 @@ export async function askGeminiAssistant(input: GeminiAskInput): Promise<GeminiA
     };
   }
 
+  const hasAudioClips = Boolean(input.audioClips && input.audioClips.length > 0);
+
   const systemInstruction = [
     `Bạn là Trợ lý AI đồng hành trong phòng gọi nhóm "${input.roomName}" của ứng dụng With Vu (nhóm bạn thân học lập trình, học tập và chơi game).`,
     'Khả năng nắm bắt ngữ cảnh:',
-    '- Bạn được cung cấp danh sách thành viên đang trong phòng, lịch sử trò chuyện trong khung Chat của phiên gọi, và (nếu phòng bật Phụ đề CC) cả lời nói thực tế mọi người vừa trao đổi qua micro.',
+    '- Bạn được cung cấp danh sách thành viên đang trong phòng, lịch sử trò chuyện trong khung Chat của phiên gọi, bản ghi lời nói (nếu phòng bật Phụ đề CC / AI ghi nhớ toàn buổi), và/hoặc các đoạn ghi âm trực tiếp 3–4 phút gần nhất của cuộc gọi.',
+    '- Nếu có tệp âm thanh đính kèm: hãy lắng nghe trực tiếp theo đúng thứ tự thời gian (đó là hội thoại thoại thực tế vừa diễn ra trong phòng) để nắm nội dung và trả lời chính xác câu hỏi của người dùng.',
     '- Hãy chủ động kết nối mạch trò chuyện xuyên suốt: nhớ ai đã nói/hỏi gì trước đó để trả lời tự nhiên các câu hỏi nối tiếp ("ý vừa nãy", "tóm tắt nãy giờ", "chốt lại việc cần làm", "sửa tiếp đoạn code trên").',
     'Quy tắc trả lời:',
     '- Trả lời bằng tiếng Việt tự nhiên, súc tích, đi thẳng vào trọng tâm (tối đa ~1.600 ký tự để đọc gọn trong khung chat).',
     '- Khi được nhờ tóm tắt hoặc chốt việc: trình bày theo gạch đầu dòng ngắn gọn (Chủ đề chính / Ý đã chốt / Việc cần làm theo tên từng người nếu có).',
     '- Nếu hỏi về code, lỗi bug hoặc ảnh chụp: chỉ rõ nguyên nhân và đưa ví dụ sửa ngắn bằng khối ```code```.',
     '- Không sử dụng thẻ HTML thô; chỉ dùng văn bản thuần, gạch đầu dòng và khối mã markdown đơn giản.',
-    '- Nếu thông tin chưa có trong ngữ cảnh chat hay phụ đề, hãy nói thẳng ngắn gọn thay vì bịa đặt.',
+    '- Nếu thông tin chưa có trong ngữ cảnh chat, phụ đề hay âm thanh, hãy nói thẳng ngắn gọn thay vì bịa đặt.',
   ].join('\n');
 
   const participantsLine =
@@ -152,17 +161,31 @@ export async function askGeminiAssistant(input: GeminiAskInput): Promise<GeminiA
   const textBlock = [
     participantsLine,
     spokenLines
-      ? `--- Lời nói trao đổi qua micro trong phòng (Phụ đề trực tiếp) ---\n${spokenLines}`
+      ? `--- Lời nói trao đổi qua micro trong phòng (Phụ đề / Ghi nhớ toàn buổi) ---\n${spokenLines}`
+      : '',
+    hasAudioClips
+      ? `--- Đính kèm ${input.audioClips!.length} đoạn âm thanh cuộc gọi gần nhất (~3–4 phút vừa qua, theo thứ tự thời gian) ---`
       : '',
     contextLines
       ? `--- Lịch sử trò chuyện trong khung Chat của phiên gọi ---\n${contextLines}`
       : '',
-    `--- Yêu cầu mới từ ${input.askerName} ---\n${input.prompt || 'Hãy phân tích và giải thích hình ảnh đính kèm giúp mình.'}`,
+    `--- Yêu cầu mới từ ${input.askerName} ---\n${input.prompt || 'Hãy phân tích và giải thích hình ảnh / âm thanh đính kèm giúp mình.'}`,
   ]
     .filter(Boolean)
     .join('\n\n');
 
   userParts.push({ text: textBlock });
+
+  if (input.audioClips && input.audioClips.length > 0) {
+    for (const clip of input.audioClips.slice(0, 4)) {
+      userParts.push({
+        inline_data: {
+          mime_type: clip.mimeType,
+          data: clip.base64Data,
+        },
+      });
+    }
+  }
 
   if (input.image) {
     userParts.push({

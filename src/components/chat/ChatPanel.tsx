@@ -28,6 +28,7 @@ import { Avatar } from '@/components/ui/Avatar';
 import { ImageLightbox } from '@/components/chat/ImageLightbox';
 import type { ChatDeltaEvent } from '@/hooks/useRoomChat';
 import type { LiveCaptionLine } from '@/hooks/useLiveCaptions';
+import type { CapturedAudioClip } from '@/hooks/useRollingAudioBuffer';
 import type {
   ChatMessageItem,
   MessageReactionSummary,
@@ -43,6 +44,9 @@ interface ChatPanelProps {
   participants: RoomParticipantSummary[];
   messages: ChatMessageItem[];
   spokenTranscript: LiveCaptionLine[];
+  aiMemoryEnabled: boolean;
+  rollingAudioReady: boolean;
+  onCaptureRecentAudio: () => Promise<CapturedAudioClip[]>;
   loading: boolean;
   aiThinkingBy: string | null;
   onAiThinkingChange: (askerName: string | null) => void;
@@ -171,6 +175,9 @@ export function ChatPanel({
   participants,
   messages,
   spokenTranscript,
+  aiMemoryEnabled,
+  rollingAudioReady,
+  onCaptureRecentAudio,
   loading,
   aiThinkingBy,
   onAiThinkingChange,
@@ -223,6 +230,23 @@ export function ChatPanel({
         time: formatTime(new Date(line.updatedAt).toISOString()),
       }));
 
+      // Solution 1 + 2 hybrid:
+      // - If full-session transcript is live & fresh (<45s), rely on speaker-labeled text.
+      // - Otherwise (normal call with CC & AI Memory OFF), attach the last 3–4 min of RAM audio
+      //   so Gemini listens directly to what the room just talked about!
+      const lastTranscriptAt =
+        spokenTranscript.length > 0
+          ? spokenTranscript[spokenTranscript.length - 1].updatedAt
+          : 0;
+      const hasFreshTranscript =
+        spokenTranscript.length > 0 &&
+        (aiMemoryEnabled || Date.now() - lastTranscriptAt < 45_000);
+
+      let audioClips: CapturedAudioClip[] = [];
+      if (!hasFreshTranscript && rollingAudioReady) {
+        audioClips = await onCaptureRecentAudio().catch(() => []);
+      }
+
       const res = await fetch(`/api/rooms/${roomId}/ai`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -230,6 +254,7 @@ export function ChatPanel({
           messageId,
           prompt: promptText,
           spokenTranscript: recentSpoken,
+          audioClips,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -591,11 +616,13 @@ export function ChatPanel({
             <span className="truncate">
               Trí nhớ AI: {Math.min(messages.filter((m) => !m.is_revoked).length, 30)} tin chat
               {spokenTranscript.length > 0
-                ? ` • ${Math.min(spokenTranscript.length, 40)} câu nói (CC)`
-                : ' • Bật CC để AI nghe cả lời nói'}
+                ? ` • ${Math.min(spokenTranscript.length, 40)} câu toàn buổi`
+                : rollingAudioReady
+                  ? ' • Âm thanh 3–4p gần nhất (0đ)'
+                  : ''}
             </span>
           </span>
-          {(messages.length > 0 || spokenTranscript.length > 0) && (
+          {(messages.length > 0 || spokenTranscript.length > 0 || rollingAudioReady) && (
             <button
               type="button"
               onClick={() => {
