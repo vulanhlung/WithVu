@@ -1,10 +1,25 @@
 import type { Metadata, Viewport } from 'next';
 import { ThemeProvider } from '@/components/providers/ThemeProvider';
+import { PwaRegistrar } from '@/components/pwa/PwaRegistrar';
 import './globals.css';
 
 export const metadata: Metadata = {
   title: 'With Vu',
+  applicationName: 'With Vu',
   description: 'Không gian gọi video dành riêng cho nhóm bạn của Hoàng Vũ.',
+  appleWebApp: {
+    capable: true,
+    title: 'With Vu',
+    statusBarStyle: 'black-translucent',
+  },
+  icons: {
+    icon: [
+      { url: '/favicon.svg', type: 'image/svg+xml' },
+      { url: '/icons/icon-192.png', sizes: '192x192', type: 'image/png' },
+      { url: '/icons/icon-512.png', sizes: '512x512', type: 'image/png' },
+    ],
+    apple: [{ url: '/apple-touch-icon.png', sizes: '180x180', type: 'image/png' }],
+  },
 };
 
 export const viewport: Viewport = {
@@ -44,7 +59,10 @@ export default function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
       <body className="min-h-[100dvh] font-sans antialiased">
-        <ThemeProvider>{children}</ThemeProvider>
+        <ThemeProvider>
+          <PwaRegistrar />
+          {children}
+        </ThemeProvider>
       </body>
     </html>
   );

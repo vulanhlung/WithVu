@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { Avatar } from '@/components/ui/Avatar';
 import { ThemeToggle } from '@/components/ui/ThemeToggle';
+import { InstallAppButton } from '@/components/pwa/InstallAppButton';
 import { ProfileModal } from '@/components/profile/ProfileModal';
 import { MemberList } from '@/components/workspace/MemberList';
 import { AdminModal } from '@/components/admin/AdminModal';
@@ -701,6 +702,7 @@ export function WorkspaceShell({
           </div>
 
           <div className="flex items-center gap-2">
+            <InstallAppButton onInstalled={showToast} />
             <ThemeToggle compact />
             <button
               type="button"
