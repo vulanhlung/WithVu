@@ -2,24 +2,28 @@ import { NextResponse } from 'next/server';
 import { requireApprovedUser } from '@/lib/supabase/require-auth';
 import { getDefaultStunServers } from '@/lib/webrtc/ice-config';
 
+type TurnProvider = 'cloudflare' | 'metered' | 'static' | 'none';
+
 interface IceServersResponse {
   iceServers: RTCIceServer[];
   hasTurn: boolean;
+  turnProvider: TurnProvider;
 }
 
-// Short server-side cache (10 minutes) for Metered TURN credentials to avoid hitting API rate limits
+// Cache Cloudflare Realtime TURN credentials (TTL 24h from Cloudflare, cached 6h server-side)
+const CLOUDFLARE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+let cloudflareCache: { iceServers: RTCIceServer[]; expiresAt: number } | null = null;
+
+// Short server-side cache (10 minutes) for Metered TURN credentials
 const METERED_CACHE_TTL_MS = 10 * 60 * 1000;
 let meteredCache: { iceServers: RTCIceServer[]; expiresAt: number } | null = null;
 
-function getStaticTurnServers(): RTCIceServer[] {
-  const turnUrl = (process.env.TURN_URL ?? process.env.NEXT_PUBLIC_TURN_URL)?.trim();
-  const turnUsername = (
-    process.env.TURN_USERNAME ?? process.env.NEXT_PUBLIC_TURN_USERNAME
-  )?.trim();
-  const turnCredential = (
-    process.env.TURN_CREDENTIAL ?? process.env.NEXT_PUBLIC_TURN_CREDENTIAL
-  )?.trim();
-
+function parseStaticTurnGroup(
+  rawUrl?: string,
+  rawUsername?: string,
+  rawCredential?: string
+): RTCIceServer[] {
+  const turnUrl = rawUrl?.trim();
   if (!turnUrl) return [];
 
   const urls = turnUrl
@@ -29,6 +33,9 @@ function getStaticTurnServers(): RTCIceServer[] {
 
   if (urls.length === 0) return [];
 
+  const turnUsername = rawUsername?.trim();
+  const turnCredential = rawCredential?.trim();
+
   return [
     {
       urls,
@@ -36,6 +43,78 @@ function getStaticTurnServers(): RTCIceServer[] {
       ...(turnCredential ? { credential: turnCredential } : {}),
     },
   ];
+}
+
+function getStaticTurnServers(): RTCIceServer[] {
+  const primary = parseStaticTurnGroup(
+    process.env.TURN_URL ?? process.env.NEXT_PUBLIC_TURN_URL,
+    process.env.TURN_USERNAME ?? process.env.NEXT_PUBLIC_TURN_USERNAME,
+    process.env.TURN_CREDENTIAL ?? process.env.NEXT_PUBLIC_TURN_CREDENTIAL
+  );
+  const backup = parseStaticTurnGroup(
+    process.env.BACKUP_TURN_URL,
+    process.env.BACKUP_TURN_USERNAME,
+    process.env.BACKUP_TURN_CREDENTIAL
+  );
+  return [...primary, ...backup];
+}
+
+async function fetchCloudflareTurnServers(): Promise<RTCIceServer[]> {
+  const keyId = process.env.CLOUDFLARE_TURN_KEY_ID?.trim();
+  const apiToken = process.env.CLOUDFLARE_TURN_API_TOKEN?.trim();
+
+  if (!keyId || !apiToken) return [];
+
+  if (cloudflareCache && cloudflareCache.expiresAt > Date.now()) {
+    return cloudflareCache.iceServers;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3500);
+
+  try {
+    const endpoint = `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/generate-ice-servers`;
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ ttl: 86_400 }),
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+
+    if (!res.ok) return [];
+
+    const data = (await res.json().catch(() => ({}))) as {
+      iceServers?: RTCIceServer | RTCIceServer[];
+    };
+
+    const rawList = Array.isArray(data.iceServers)
+      ? data.iceServers
+      : data.iceServers
+        ? [data.iceServers]
+        : [];
+
+    const validServers = rawList.filter(
+      (item): item is RTCIceServer =>
+        Boolean(item && typeof item === 'object' && 'urls' in item)
+    );
+
+    if (validServers.length > 0) {
+      cloudflareCache = {
+        iceServers: validServers,
+        expiresAt: Date.now() + CLOUDFLARE_CACHE_TTL_MS,
+      };
+    }
+
+    return validServers;
+  } catch {
+    clearTimeout(timeout);
+    return [];
+  }
 }
 
 async function fetchMeteredTurnServers(): Promise<RTCIceServer[]> {
@@ -48,11 +127,11 @@ async function fetchMeteredTurnServers(): Promise<RTCIceServer[]> {
     return meteredCache.iceServers;
   }
 
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 3000);
-    const endpoint = `https://${encodeURIComponent(appName)}.metered.live/api/v1/turn/credentials?apiKey=${encodeURIComponent(apiKey)}`;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3000);
 
+  try {
+    const endpoint = `https://${encodeURIComponent(appName)}.metered.live/api/v1/turn/credentials?apiKey=${encodeURIComponent(apiKey)}`;
     const res = await fetch(endpoint, {
       cache: 'no-store',
       signal: controller.signal,
@@ -78,8 +157,16 @@ async function fetchMeteredTurnServers(): Promise<RTCIceServer[]> {
 
     return validServers;
   } catch {
+    clearTimeout(timeout);
     return [];
   }
+}
+
+function containsTurnServer(servers: RTCIceServer[]): boolean {
+  return servers.some((server) => {
+    const list = Array.isArray(server.urls) ? server.urls : [server.urls];
+    return list.some((u) => typeof u === 'string' && /^turns?:/i.test(u));
+  });
 }
 
 export async function GET() {
@@ -87,18 +174,35 @@ export async function GET() {
   if (!auth.ok) return auth.response;
 
   const stunServers = getDefaultStunServers();
-  const staticTurns = getStaticTurnServers();
-  const meteredTurns = await fetchMeteredTurnServers();
 
+  // Priority 1: Cloudflare Realtime TURN (1 TB/month free allowance)
+  const cloudflareTurns = await fetchCloudflareTurnServers();
+  if (containsTurnServer(cloudflareTurns)) {
+    const payload: IceServersResponse = {
+      iceServers: [...cloudflareTurns, ...stunServers],
+      hasTurn: true,
+      turnProvider: 'cloudflare',
+    };
+    return NextResponse.json(payload, { headers: { 'Cache-Control': 'no-store' } });
+  }
+
+  // Priority 2: Metered Dynamic API or Static TURN (Metered / Turnix / ExpressTURN)
+  const meteredTurns = await fetchMeteredTurnServers();
+  const staticTurns = getStaticTurnServers();
   const iceServers: RTCIceServer[] = [...stunServers, ...meteredTurns, ...staticTurns];
-  const hasTurn = iceServers.some((server) => {
-    const list = Array.isArray(server.urls) ? server.urls : [server.urls];
-    return list.some((u) => typeof u === 'string' && /^turns?:/i.test(u));
-  });
+
+  const hasMetered = containsTurnServer(meteredTurns);
+  const hasStatic = containsTurnServer(staticTurns);
+  const turnProvider: TurnProvider = hasMetered
+    ? 'metered'
+    : hasStatic
+      ? 'static'
+      : 'none';
 
   const payload: IceServersResponse = {
     iceServers,
-    hasTurn,
+    hasTurn: hasMetered || hasStatic,
+    turnProvider,
   };
 
   return NextResponse.json(payload, {

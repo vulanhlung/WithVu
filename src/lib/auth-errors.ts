@@ -19,6 +19,12 @@ export function mapAuthErrorToVietnamese(message: string): string {
   if (lower.includes('network') || lower.includes('fetch')) {
     return 'Không thể kết nối máy chủ. Vui lòng kiểm tra đường truyền mạng.';
   }
+  if (lower.includes('provider is not enabled') || lower.includes('unsupported provider')) {
+    return 'Đăng nhập bằng Google chưa được bật trên Supabase. Quản trị viên vui lòng bật Google Provider trước.';
+  }
+  if (lower.includes('access_denied')) {
+    return 'Bạn đã hủy quá trình đăng nhập bằng Google.';
+  }
   if (lower.includes('auth_callback_failed')) {
     return 'Đăng nhập bằng Google không thành công. Vui lòng thử lại.';
   }

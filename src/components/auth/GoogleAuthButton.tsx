@@ -25,6 +25,9 @@ export function GoogleAuthButton({
         provider: 'google',
         options: {
           redirectTo: `${getSiteUrl()}/auth/callback`,
+          queryParams: {
+            prompt: 'select_account',
+          },
         },
       });
       if (error) {
