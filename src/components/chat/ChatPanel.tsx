@@ -190,7 +190,7 @@ export function ChatPanel({
 }: ChatPanelProps) {
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
   const [input, setInput] = useState('');
   const [replyTo, setReplyTo] = useState<ChatMessageItem | null>(null);
@@ -206,6 +206,14 @@ export function ChatPanel({
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, aiThinkingBy]);
+
+  // Auto-expand chat textarea vertically (1 line -> up to ~6 lines) so long text stays fully visible
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 144)}px`;
+  }, [input]);
 
   useEffect(() => {
     return () => {
@@ -304,7 +312,7 @@ export function ChatPanel({
     setPendingImageUrl(URL.createObjectURL(file));
   };
 
-  const handlePaste = (e: ClipboardEvent<HTMLInputElement>) => {
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     const items = e.clipboardData?.items;
     if (!items) return;
     for (let i = 0; i < items.length; i += 1) {
@@ -783,30 +791,33 @@ export function ChatPanel({
                         Tin nhắn đã được thu hồi
                       </p>
                     ) : editingId === msg.id ? (
-                      <div className="mt-1.5 flex items-center gap-1.5">
-                        <input
-                          type="text"
+                      <div className="mt-1.5 flex items-end gap-1.5">
+                        <textarea
+                          rows={2}
                           value={editValue}
                           onChange={(e) => setEditValue(e.target.value)}
                           onKeyDown={(e) => {
-                            if (e.key === 'Enter') void handleSaveEdit(msg.id);
+                            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                              e.preventDefault();
+                              void handleSaveEdit(msg.id);
+                            }
                             if (e.key === 'Escape') setEditingId(null);
                           }}
-                          className="min-h-[34px] flex-1 rounded-lg border border-[#F97316] bg-[var(--bg-primary)] px-2.5 text-xs text-[var(--text-primary)] outline-none"
+                          className="max-h-36 min-h-[56px] flex-1 resize-y rounded-lg border border-[#F97316] bg-[var(--bg-primary)] px-2.5 py-1.5 text-xs leading-relaxed text-[var(--text-primary)] outline-none"
                         />
                         <button
                           type="button"
                           onClick={() => {
                             void handleSaveEdit(msg.id);
                           }}
-                          className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#F97316] text-white"
+                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#F97316] text-white"
                         >
                           <Check className="h-3.5 w-3.5" />
                         </button>
                         <button
                           type="button"
                           onClick={() => setEditingId(null)}
-                          className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)]"
+                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)]"
                         >
                           <X className="h-3.5 w-3.5" />
                         </button>
@@ -1015,7 +1026,7 @@ export function ChatPanel({
           </div>
         )}
 
-        <form onSubmit={handleSend} className="flex items-center gap-1.5">
+        <form onSubmit={handleSend} className="flex items-end gap-1.5">
           <input
             ref={fileInputRef}
             type="file"
@@ -1054,15 +1065,21 @@ export function ChatPanel({
             <Sparkles className="h-4 w-4" />
           </button>
 
-          <input
+          <textarea
             ref={inputRef}
-            type="text"
+            rows={1}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onPaste={handlePaste}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                e.currentTarget.form?.requestSubmit();
+              }
+            }}
             maxLength={2000}
-            placeholder="Nhắn tin, @AI hỏi trợ lý hoặc Ctrl+V ảnh..."
-            className="min-h-[40px] min-w-0 flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-3 text-sm text-[var(--text-primary)] outline-none focus:border-[#F97316]"
+            placeholder="Nhắn tin, @AI hỏi trợ lý... (Shift+Enter xuống dòng)"
+            className="max-h-36 min-h-[40px] min-w-0 flex-1 resize-none overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-3 py-2 text-sm leading-5 text-[var(--text-primary)] outline-none focus:border-[#F97316]"
           />
 
           <button
