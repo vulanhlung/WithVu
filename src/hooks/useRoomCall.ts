@@ -45,6 +45,7 @@ export function useRoomCall({
   const [cameraEnabled, setCameraEnabled] = useState(false);
   const [screenSharing, setScreenSharing] = useState(false);
   const [localSpeaking, setLocalSpeaking] = useState(false);
+  const [localAudioTrack, setLocalAudioTrack] = useState<MediaStreamTrack | null>(null);
   const [localCameraStream, setLocalCameraStream] = useState<MediaStream | null>(null);
   const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
   const [watchingScreenUserId, setWatchingScreenUserId] = useState<string | null>(null);
@@ -91,6 +92,7 @@ export function useRoomCall({
       setCameraEnabled(false);
       setScreenSharing(false);
       setLocalSpeaking(false);
+      setLocalAudioTrack(null);
       setLocalCameraStream(null);
       setLocalScreenStream(null);
       setWatchingScreenUserId(null);
@@ -108,6 +110,7 @@ export function useRoomCall({
     setScreenSharing(false);
     setDeafened(false);
     setLocalSpeaking(false);
+    setLocalAudioTrack(null);
     setLocalCameraStream(null);
     setLocalScreenStream(null);
     setWatchingScreenUserId(null);
@@ -161,6 +164,7 @@ export function useRoomCall({
 
       if (track) {
         audioTrackRef.current = track;
+        setLocalAudioTrack(track);
         track.enabled = !deafenedRef.current;
         setMicEnabled(!deafenedRef.current);
         manager.setLocalAudioTrack(track);
@@ -263,6 +267,7 @@ export function useRoomCall({
         return;
       }
       audioTrackRef.current = track;
+      setLocalAudioTrack(track);
       track.enabled = true;
       peerManagerRef.current.setLocalAudioTrack(track);
 
@@ -483,6 +488,7 @@ export function useRoomCall({
     screenSharing,
     screenBusy,
     localSpeaking,
+    localAudioTrack,
     localCameraStream,
     localScreenStream,
     watchingScreenUserId,

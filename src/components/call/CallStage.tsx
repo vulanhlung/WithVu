@@ -9,7 +9,12 @@ import { LiveCaptionsOverlay } from '@/components/call/LiveCaptionsOverlay';
 import type { RoomParticipantSummary } from '@/types/database';
 import type { RemotePeerSnapshot } from '@/lib/webrtc/peer-manager';
 import type { ScreenSharePreset } from '@/lib/webrtc/media-controller';
-import type { CaptionLanguage, LiveCaptionLine } from '@/hooks/useLiveCaptions';
+import type {
+  CaptionEngine,
+  CaptionLanguage,
+  CaptionStatus,
+  LiveCaptionLine,
+} from '@/hooks/useLiveCaptions';
 
 type LayoutMode = 'grid' | 'speaker';
 
@@ -30,8 +35,8 @@ interface CallStageProps {
   onChangeScreenPreset: (preset: ScreenSharePreset) => void;
   captionsEnabled: boolean;
   captionsLanguage: CaptionLanguage;
-  captionsSpeechSupported: boolean;
-  captionsListening: boolean;
+  captionsEngine: CaptionEngine;
+  captionsStatus: CaptionStatus;
   captionLines: LiveCaptionLine[];
   captionTranscriptCount: number;
   onChangeCaptionsLanguage: (lang: CaptionLanguage) => void;
@@ -66,8 +71,8 @@ export function CallStage({
   onChangeScreenPreset,
   captionsEnabled,
   captionsLanguage,
-  captionsSpeechSupported,
-  captionsListening,
+  captionsEngine,
+  captionsStatus,
   captionLines,
   captionTranscriptCount,
   onChangeCaptionsLanguage,
@@ -366,14 +371,12 @@ export function CallStage({
           </div>
         </div>
       )}
-      {/* Live Captions floating subtitle overlay (AI-6) */}
+      {/* Live Captions floating subtitle overlay (AI-6: Deepgram Nova-3 + Web Speech fallback) */}
       <LiveCaptionsOverlay
         enabled={captionsEnabled}
         language={captionsLanguage}
-        speechSupported={captionsSpeechSupported}
-        listening={captionsListening}
-        micEnabled={micEnabled}
-        deafened={deafened}
+        engine={captionsEngine}
+        status={captionsStatus}
         lines={captionLines}
         transcriptCount={captionTranscriptCount}
         onChangeLanguage={onChangeCaptionsLanguage}

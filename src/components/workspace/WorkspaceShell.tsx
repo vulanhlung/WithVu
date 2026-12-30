@@ -222,7 +222,7 @@ export function WorkspaceShell({
     deafened: call.deafened,
   });
 
-  // Live Captions via Web Speech API + Realtime Broadcast (AI-6 — 0 VND)
+  // Live Captions: Deepgram Nova-3 Streaming (15s silence sleep) + smooth Web Speech fallback
   const captions = useLiveCaptions({
     roomId: currentRoomId,
     roomName: activeRoom?.name ?? null,
@@ -230,6 +230,7 @@ export function WorkspaceShell({
     selfDisplayName: profile.display_name,
     micEnabled: call.micEnabled,
     deafened: call.deafened,
+    localAudioTrack: call.localAudioTrack,
     onNotify: showToast,
   });
 
@@ -749,8 +750,8 @@ export function WorkspaceShell({
               }}
               captionsEnabled={captions.enabled}
               captionsLanguage={captions.language}
-              captionsSpeechSupported={captions.speechSupported}
-              captionsListening={captions.listening}
+              captionsEngine={captions.engine}
+              captionsStatus={captions.status}
               captionLines={captions.activeLines}
               captionTranscriptCount={captions.transcriptCount}
               onChangeCaptionsLanguage={captions.setLanguage}
