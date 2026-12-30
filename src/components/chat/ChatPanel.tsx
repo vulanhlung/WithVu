@@ -46,6 +46,7 @@ interface ChatPanelProps {
   spokenTranscript: LiveCaptionLine[];
   aiMemoryEnabled: boolean;
   rollingAudioReady: boolean;
+  rollingAudioSeconds: number;
   onCaptureRecentAudio: () => Promise<CapturedAudioClip[]>;
   loading: boolean;
   aiThinkingBy: string | null;
@@ -177,6 +178,7 @@ export function ChatPanel({
   spokenTranscript,
   aiMemoryEnabled,
   rollingAudioReady,
+  rollingAudioSeconds,
   onCaptureRecentAudio,
   loading,
   aiThinkingBy,
@@ -230,20 +232,19 @@ export function ChatPanel({
         time: formatTime(new Date(line.updatedAt).toISOString()),
       }));
 
-      // Solution 1 + 2 hybrid:
-      // - If full-session transcript is live & fresh (<45s), rely on speaker-labeled text.
-      // - Otherwise (normal call with CC & AI Memory OFF), attach the last 3–4 min of RAM audio
-      //   so Gemini listens directly to what the room just talked about!
+      // Hybrid Solution 1 + 2:
+      // - Always send any captured transcript (final + live interim).
+      // - Also attach the last 3–4 min of RAM audio whenever transcript is empty OR
+      //   no new transcript line arrived in the last 12 seconds (guarantees Gemini NEVER misses speech!).
       const lastTranscriptAt =
         spokenTranscript.length > 0
           ? spokenTranscript[spokenTranscript.length - 1].updatedAt
           : 0;
-      const hasFreshTranscript =
-        spokenTranscript.length > 0 &&
-        (aiMemoryEnabled || Date.now() - lastTranscriptAt < 45_000);
+      const hasVeryFreshTranscript =
+        spokenTranscript.length > 0 && Date.now() - lastTranscriptAt <= 12_000;
 
       let audioClips: CapturedAudioClip[] = [];
-      if (!hasFreshTranscript && rollingAudioReady) {
+      if (!hasVeryFreshTranscript && rollingAudioReady) {
         audioClips = await onCaptureRecentAudio().catch(() => []);
       }
 
@@ -612,17 +613,26 @@ export function ChatPanel({
         </p>
         <div className="mt-1.5 flex items-center justify-between gap-2">
           <span className="inline-flex min-w-0 items-center gap-1.5 truncate text-[10px] text-[var(--text-secondary)]">
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+            <span
+              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                spokenTranscript.length > 0 || rollingAudioSeconds > 0
+                  ? 'bg-emerald-400'
+                  : 'bg-amber-400'
+              }`}
+            />
             <span className="truncate">
-              Trí nhớ AI: {Math.min(messages.filter((m) => !m.is_revoked).length, 30)} tin chat
+              Trí nhớ AI: {Math.min(messages.filter((m) => !m.is_revoked).length, 30)} tin
               {spokenTranscript.length > 0
-                ? ` • ${Math.min(spokenTranscript.length, 40)} câu toàn buổi`
+                ? ` • ${Math.min(spokenTranscript.length, 40)} câu${aiMemoryEnabled ? ' (toàn buổi)' : ''}`
+                : ''}
+              {rollingAudioReady && rollingAudioSeconds > 0
+                ? ` • Ghi âm ${rollingAudioSeconds}s (0đ)`
                 : rollingAudioReady
-                  ? ' • Âm thanh 3–4p gần nhất (0đ)'
+                  ? ' • Đang đệm âm thanh...'
                   : ''}
             </span>
           </span>
-          {(messages.length > 0 || spokenTranscript.length > 0 || rollingAudioReady) && (
+          {(messages.length > 0 || spokenTranscript.length > 0 || rollingAudioSeconds > 0) && (
             <button
               type="button"
               onClick={() => {

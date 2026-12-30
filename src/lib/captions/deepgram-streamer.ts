@@ -30,7 +30,7 @@ interface DeepgramTranscriptMessage {
 
 const TARGET_SAMPLE_RATE = 16_000;
 const SILENCE_SLEEP_MS = 15_000;
-const SPEECH_RMS_THRESHOLD = 0.015;
+const SPEECH_RMS_THRESHOLD = 0.004;
 const MAX_PREBUFFER_BYTES = Math.round(TARGET_SAMPLE_RATE * 2 * 0.65); // ~650ms of 16kHz 16-bit PCM
 const MAX_CONNECTING_BUFFER_BYTES = Math.round(TARGET_SAMPLE_RATE * 2 * 3.0); // max 3s while connecting
 
@@ -92,6 +92,7 @@ export class DeepgramCaptionStreamer {
   private readonly onFallback: (reason?: string) => void;
 
   private language: DeepgramLanguage = 'multi';
+  private clonedTrack: MediaStreamTrack | null = null;
   private audioCtx: AudioContext | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private processorNode: ScriptProcessorNode | null = null;
@@ -146,7 +147,9 @@ export class DeepgramCaptionStreamer {
         await audioCtx.resume().catch(() => {});
       }
 
-      const stream = new MediaStream([audioTrack]);
+      const clonedTrack = audioTrack.clone();
+      this.clonedTrack = clonedTrack;
+      const stream = new MediaStream([clonedTrack]);
       const source = audioCtx.createMediaStreamSource(stream);
       const processor = audioCtx.createScriptProcessor(4096, 1, 1);
       const zeroGain = audioCtx.createGain();
@@ -429,6 +432,7 @@ export class DeepgramCaptionStreamer {
       this.processorNode?.disconnect();
       this.sourceNode?.disconnect();
       this.zeroGainNode?.disconnect();
+      this.clonedTrack?.stop();
       if (this.audioCtx && this.audioCtx.state !== 'closed') {
         void this.audioCtx.close();
       }
@@ -436,6 +440,7 @@ export class DeepgramCaptionStreamer {
       // Ignore Web Audio teardown errors
     }
 
+    this.clonedTrack = null;
     this.processorNode = null;
     this.sourceNode = null;
     this.zeroGainNode = null;

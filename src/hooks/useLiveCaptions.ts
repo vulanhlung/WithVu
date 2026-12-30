@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { RealtimeChannel } from '@supabase/supabase-js';
 import { createClient } from '@/lib/supabase/client';
 import {
@@ -574,6 +574,16 @@ export function useLiveCaptions({
     notifyRef.current('Đã tải xuống bản ghi phụ đề (.txt).');
   }, [roomName, transcriptLog]);
 
+  // Include both finalized transcript lines AND any active in-progress speech so words spoken
+  // 1 second before asking @AI are never missed!
+  const combinedTranscript = useMemo(() => {
+    const existingIds = new Set(transcriptLog.map((l) => l.id));
+    const pendingInterim = activeLines.filter(
+      (l) => !l.isFinal && !existingIds.has(l.id) && l.text.trim().length > 0
+    );
+    return [...transcriptLog, ...pendingInterim];
+  }, [activeLines, transcriptLog]);
+
   return {
     captionsVisible,
     aiMemoryEnabled,
@@ -584,7 +594,8 @@ export function useLiveCaptions({
     status,
     activeLines,
     transcriptLog,
-    transcriptCount: transcriptLog.length,
+    combinedTranscript,
+    transcriptCount: combinedTranscript.length,
     toggleCaptions,
     toggleAiMemory,
     downloadTranscript,

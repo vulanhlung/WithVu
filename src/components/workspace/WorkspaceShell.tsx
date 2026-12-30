@@ -865,9 +865,10 @@ export function WorkspaceShell({
               selfAvatarUrl={profile.avatar_url}
               participants={activeRoom.participants}
               messages={chat.messages}
-              spokenTranscript={captions.transcriptLog}
+              spokenTranscript={captions.combinedTranscript}
               aiMemoryEnabled={captions.aiMemoryEnabled}
               rollingAudioReady={rollingAudio.ready}
+              rollingAudioSeconds={rollingAudio.bufferedSeconds}
               onCaptureRecentAudio={rollingAudio.captureRecentAudioClips}
               loading={chat.loading}
               aiThinkingBy={chat.aiThinkingBy}
