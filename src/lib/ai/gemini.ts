@@ -8,8 +8,9 @@ export const AI_DISPLAY_NAME = 'Trợ lý AI';
 
 const DEFAULT_FALLBACK_MODELS = [
   'gemini-flash-latest',
+  'gemini-flash-lite-latest',
   'gemini-2.5-flash',
-  'gemini-2.0-flash',
+  'gemini-2.5-flash-lite',
 ];
 
 const MAX_ROOM_REQUESTS_PER_MIN = 15;
@@ -167,7 +168,6 @@ export async function askGeminiAssistant(input: GeminiAskInput): Promise<GeminiA
             },
           ],
           generationConfig: {
-            temperature: 0.5,
             maxOutputTokens: 700,
           },
         }),
@@ -198,6 +198,13 @@ export async function askGeminiAssistant(input: GeminiAskInput): Promise<GeminiA
             error:
               'Khóa GEMINI_API_KEY chưa hợp lệ hoặc bị từ chối quyền. Quản trị viên vui lòng kiểm tra lại trên Vercel.',
           };
+        }
+        if (res.status === 503) {
+          // Model overloaded temporarily — try next fallback model automatically
+          lastErrorStatus = 503;
+          lastErrorMessage =
+            'Máy chủ Google Gemini đang quá tải tạm thời. Vui lòng thử gửi lại sau vài giây.';
+          continue;
         }
         lastErrorStatus = res.status;
         lastErrorMessage =
