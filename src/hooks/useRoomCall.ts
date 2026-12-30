@@ -247,6 +247,66 @@ export function useRoomCall({
     peerManagerRef.current.syncParticipantIds(participantIds);
   }, [roomId, participantIds]);
 
+  // Keep mobile PWA calls alive in the background (MediaSession) and prevent screen sleep while watching (WakeLock)
+  useEffect(() => {
+    if (!roomId || typeof window === 'undefined') return;
+
+    if ('mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: 'With Vu — Đang trong cuộc gọi',
+          artist: 'Cuộc gọi thoại & video đang hoạt động',
+          artwork: [
+            { src: '/icons/icon-192.png', sizes: '192x192', type: 'image/png' },
+            { src: '/icons/icon-512.png', sizes: '512x512', type: 'image/png' },
+          ],
+        });
+        navigator.mediaSession.playbackState = 'playing';
+      } catch {
+        // Ignore browsers with partial MediaSession support
+      }
+    }
+
+    let wakeLock: { release: () => Promise<void> } | null = null;
+    const navWithWakeLock = navigator as Navigator & {
+      wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+    };
+
+    const requestWakeLock = async () => {
+      if (document.visibilityState !== 'visible' || !navWithWakeLock.wakeLock) return;
+      try {
+        wakeLock = await navWithWakeLock.wakeLock.request('screen');
+      } catch {
+        // Ignore wakeLock denial on low-battery or unsupported devices
+      }
+    };
+
+    void requestWakeLock();
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void requestWakeLock();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (wakeLock) {
+        void wakeLock.release().catch(() => {});
+        wakeLock = null;
+      }
+      if ('mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.playbackState = 'none';
+          navigator.mediaSession.metadata = null;
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+    };
+  }, [roomId]);
+
   // Auto-stop watching if the watched presenter stopped sharing or left the room
   useEffect(() => {
     if (!watchingScreenUserId) return;

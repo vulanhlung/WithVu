@@ -186,7 +186,21 @@ export function useWorkspaceRealtime({
       handlersRef.current.onRoomsChanged();
     };
 
-    const handlePageHide = () => {
+    const isMobileDevice =
+      typeof navigator !== 'undefined' &&
+      /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && navigator.onLine) {
+        sendHeartbeat('ping');
+        handlersRef.current.onRoomsChanged();
+      }
+    };
+
+    const handlePageHide = (event: PageTransitionEvent) => {
+      // On mobile (Android/iOS), switching apps fires `pagehide` — NEVER kick the user out!
+      // Keep the room slot alive for background voice calls; true force-close is swept by cleanup.
+      if (isMobileDevice || event.persisted) return;
       if (roomIdRef.current && navigator.sendBeacon) {
         navigator.sendBeacon(`/api/rooms/${roomIdRef.current}/leave`);
       }
@@ -195,12 +209,14 @@ export function useWorkspaceRealtime({
     window.addEventListener('offline', handleOffline);
     window.addEventListener('online', handleOnline);
     window.addEventListener('pagehide', handlePageHide);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       window.clearInterval(interval);
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('pagehide', handlePageHide);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [currentRoomId]);
 
