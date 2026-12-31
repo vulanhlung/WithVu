@@ -91,7 +91,7 @@ export function RemoteAudioPlayer({ remotePeers, localDeafened }: RemoteAudioPla
 
   return (
     <>
-      <div className="hidden" aria-hidden="true">
+      <div className="sr-only" aria-hidden="true">
         {peersWithAudio.map((peer) => (
           <PeerAudioElement
             key={peer.userId}

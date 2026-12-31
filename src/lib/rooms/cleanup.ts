@@ -39,7 +39,7 @@ export async function cleanupEmptyRoom(roomId: string, deleteIfTemporary = true)
   }
 }
 
-const STALE_CONNECTED_TIMEOUT_MS = 60_000; // 4 missed 15s heartbeats => ghost/crashed tab
+const STALE_CONNECTED_TIMEOUT_MS = 90_000; // 90s grace (handles throttled mobile background timers)
 
 /**
  * Evicts both:

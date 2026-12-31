@@ -243,6 +243,27 @@ export class PeerManager {
     this.announceJoin(targetUserId, true);
   }
 
+  /**
+   * Called when a mobile browser/PWA returns to foreground (`visibilitychange === 'visible'`)
+   * or network comes back online — immediately restarts any stalled/disconnected ICE links.
+   */
+  recoverConnections(): void {
+    if (this.destroyed || !this.ready) return;
+    for (const [remoteId, entry] of this.peers.entries()) {
+      const ice = entry.pc.iceConnectionState;
+      const conn = entry.pc.connectionState;
+      if (ice === 'failed' || conn === 'failed') {
+        this.reconnectPeer(remoteId);
+      } else if (ice === 'disconnected' || conn === 'disconnected') {
+        if (this.selfId > remoteId) {
+          void this.triggerOffer(entry, { iceRestart: true });
+        } else {
+          this.announceJoin(remoteId, false);
+        }
+      }
+    }
+  }
+
   setLocalAudioTrack(track: MediaStreamTrack | null): void {
     this.localAudioTrack = track;
     this.localAudioStream = track ? new MediaStream([track]) : null;

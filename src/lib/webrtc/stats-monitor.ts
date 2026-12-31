@@ -19,6 +19,8 @@ interface CandidateStatLike {
   protocol?: string;
   relayProtocol?: string;
   url?: string;
+  address?: string;
+  ip?: string;
 }
 
 function extractHostFromTurnUrl(url?: string): string | null {
@@ -131,7 +133,10 @@ export async function measureConnectionQuality(
             if (!activeRelayHost) {
               activeRelayHost =
                 extractHostFromTurnUrl(localCand?.url) ??
-                extractHostFromTurnUrl(remoteCand?.url);
+                extractHostFromTurnUrl(remoteCand?.url) ??
+                (localCand?.candidateType === 'relay'
+                  ? (localCand.address ?? localCand.ip ?? null)
+                  : (remoteCand?.address ?? remoteCand?.ip ?? null));
             }
           } else if (localCand || remoteCand) {
             sawDirect = true;

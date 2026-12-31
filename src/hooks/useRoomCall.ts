@@ -273,10 +273,46 @@ export function useRoomCall({
     peerManagerRef.current.syncParticipantIds(participantIds);
   }, [roomId, participantIds]);
 
-  // Keep mobile PWA calls alive in the background (MediaSession) and prevent screen sleep while watching (WakeLock)
+  // Keep mobile PWA calls alive in the background (Silent AudioContext KeepAlive + MediaSession),
+  // prevent screen sleep while watching (WakeLock), and immediately recover ICE on foreground return.
   useEffect(() => {
     if (!roomId || typeof window === 'undefined') return;
 
+    // 1. Silent AudioContext keepalive prevents Chrome Android from freezing background tabs
+    let keepAliveCtx: AudioContext | null = null;
+    let silentBufferSrc: AudioBufferSourceNode | null = null;
+
+    const startSilentAudioKeepAlive = () => {
+      try {
+        const AudioCtxCtor =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (!AudioCtxCtor) return;
+
+        if (!keepAliveCtx) {
+          keepAliveCtx = new AudioCtxCtor();
+          const buffer = keepAliveCtx.createBuffer(1, 1, 22050);
+          const src = keepAliveCtx.createBufferSource();
+          src.buffer = buffer;
+          src.loop = true;
+          const zeroGain = keepAliveCtx.createGain();
+          zeroGain.gain.value = 0;
+          src.connect(zeroGain);
+          zeroGain.connect(keepAliveCtx.destination);
+          src.start(0);
+          silentBufferSrc = src;
+        }
+        if (keepAliveCtx.state === 'suspended') {
+          void keepAliveCtx.resume().catch(() => {});
+        }
+      } catch {
+        // Ignore autoplay restriction until first user gesture
+      }
+    };
+
+    startSilentAudioKeepAlive();
+
+    // 2. Claim MediaSession status so Android treats this tab/PWA as an active call
     if ('mediaSession' in navigator) {
       try {
         navigator.mediaSession.metadata = new MediaMetadata({
@@ -293,6 +329,7 @@ export function useRoomCall({
       }
     }
 
+    // 3. Keep screen awake while viewing video/screen share in foreground
     let wakeLock: { release: () => Promise<void> } | null = null;
     const navWithWakeLock = navigator as Navigator & {
       wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
@@ -311,13 +348,39 @@ export function useRoomCall({
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
+        startSilentAudioKeepAlive();
         void requestWakeLock();
+        peerManagerRef.current?.recoverConnections();
       }
     };
+
+    const handleOnline = () => {
+      peerManagerRef.current?.recoverConnections();
+    };
+
+    const handleGestureUnlock = () => {
+      startSilentAudioKeepAlive();
+    };
+
     document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('pointerdown', handleGestureUnlock, { passive: true });
 
     return () => {
       document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('pointerdown', handleGestureUnlock);
+
+      try {
+        silentBufferSrc?.stop();
+        silentBufferSrc?.disconnect();
+        if (keepAliveCtx && keepAliveCtx.state !== 'closed') {
+          void keepAliveCtx.close().catch(() => {});
+        }
+      } catch {
+        // Ignore AudioContext cleanup errors
+      }
+
       if (wakeLock) {
         void wakeLock.release().catch(() => {});
         wakeLock = null;
