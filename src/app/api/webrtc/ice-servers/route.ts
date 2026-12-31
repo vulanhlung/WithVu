@@ -3,10 +3,17 @@ import { requireApprovedUser } from '@/lib/supabase/require-auth';
 
 type TurnProvider = 'cloudflare' | 'turnix' | 'metered' | 'static' | 'none';
 
+interface IceServersDiagnostics {
+  turnixOnlineRegions: string[];
+  turnixPickedRegion: string | null;
+  turnixIsAsia: boolean;
+}
+
 interface IceServersResponse {
   iceServers: RTCIceServer[];
   hasTurn: boolean;
   turnProvider: TurnProvider;
+  diagnostics?: IceServersDiagnostics;
 }
 
 // Cache Cloudflare Realtime TURN credentials (TTL 24h from Cloudflare, cached 6h server-side)
@@ -16,6 +23,49 @@ let cloudflareCache: { iceServers: RTCIceServer[]; expiresAt: number } | null = 
 // Short server-side cache (10 minutes) for Metered TURN credentials
 const METERED_CACHE_TTL_MS = 10 * 60 * 1000;
 let meteredCache: { iceServers: RTCIceServer[]; expiresAt: number } | null = null;
+
+// Cache Turnix online regions list (15 minutes) so we never route Vietnam users to Germany
+// if Singapore is temporarily offline while Korea/Australia is online.
+const TURNIX_REGIONS_CACHE_TTL_MS = 15 * 60 * 1000;
+let turnixRegionsCache: { onlineSlugs: string[]; expiresAt: number } | null = null;
+
+const ASIA_PACIFIC_REGION_PRIORITY = ['singapore', 'korea', 'australia'] as const;
+
+function isAsiaPacificTurnUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  return (
+    lower.includes('singapore') ||
+    lower.includes('korea') ||
+    lower.includes('australia') ||
+    lower.includes('asia') ||
+    lower.includes('tokyo') ||
+    lower.includes('seoul') ||
+    lower.includes('hongkong') ||
+    lower.includes('sg.relay') ||
+    lower.includes('jp.relay') ||
+    lower.includes('in.relay')
+  );
+}
+
+function sortTurnUrlsPreferUdp(urls: string[]): string[] {
+  return [...urls].sort((a, b) => {
+    const score = (u: string) => {
+      const lower = u.toLowerCase();
+      if (lower.startsWith('stun:')) return 0;
+      const isTcp = lower.includes('transport=tcp');
+      const isTls = lower.startsWith('turns:');
+      if (!isTcp && !isTls) {
+        // Prefer UDP 3478 / 443 over UDP 80 (many ISP/school routers drop UDP 80)
+        if (lower.includes(':3478') || lower.includes(':443')) return 1;
+        return 2;
+      }
+      if (!isTcp && isTls) return 3;
+      if (lower.includes(':443')) return 4;
+      return 5;
+    };
+    return score(a) - score(b);
+  });
+}
 
 function parseStaticTurnGroup(
   rawUrl?: string,
@@ -37,7 +87,7 @@ function parseStaticTurnGroup(
 
   return [
     {
-      urls,
+      urls: sortTurnUrlsPreferUdp(urls),
       ...(turnUsername ? { username: turnUsername } : {}),
       ...(turnCredential ? { credential: turnCredential } : {}),
     },
@@ -116,17 +166,111 @@ async function fetchCloudflareTurnServers(): Promise<RTCIceServer[]> {
   }
 }
 
+interface TurnixRegionEntry {
+  slug?: string;
+  is_online?: boolean;
+  is_operational?: boolean;
+}
+
+async function fetchTurnixOnlineRegions(apiToken: string): Promise<string[]> {
+  if (turnixRegionsCache && turnixRegionsCache.expiresAt > Date.now()) {
+    return turnixRegionsCache.onlineSlugs;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 2500);
+
+  try {
+    const res = await fetch('https://turnix.io/api/v1/regions', {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${apiToken}`,
+      },
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+
+    if (!res.ok) return [];
+
+    const data = (await res.json().catch(() => null)) as
+      | TurnixRegionEntry[]
+      | { regions?: TurnixRegionEntry[]; data?: TurnixRegionEntry[] }
+      | null;
+
+    const list = Array.isArray(data)
+      ? data
+      : Array.isArray(data?.regions)
+        ? data.regions
+        : Array.isArray(data?.data)
+          ? data.data
+          : [];
+
+    const onlineSlugs = list
+      .filter((r) => Boolean(r?.slug) && r.is_online !== false && r.is_operational !== false)
+      .map((r) => r.slug!.trim().toLowerCase());
+
+    if (onlineSlugs.length > 0) {
+      turnixRegionsCache = {
+        onlineSlugs,
+        expiresAt: Date.now() + TURNIX_REGIONS_CACHE_TTL_MS,
+      };
+    }
+
+    return onlineSlugs;
+  } catch {
+    clearTimeout(timeout);
+    return [];
+  }
+}
+
 async function fetchTurnixTurnServers(
   clientIp: string | null,
   userId: string
-): Promise<RTCIceServer[]> {
+): Promise<{
+  servers: RTCIceServer[];
+  onlineRegions: string[];
+  pickedRegion: string | null;
+  isAsia: boolean;
+}> {
   const apiToken = process.env.TURNIX_API_TOKEN?.trim();
-  if (!apiToken) return [];
+  if (!apiToken) {
+    return { servers: [], onlineRegions: [], pickedRegion: null, isAsia: false };
+  }
+
+  const onlineRegions = await fetchTurnixOnlineRegions(apiToken);
+  const envRegion = process.env.TURNIX_REGION?.trim().toLowerCase();
+  const desiredRegions = [
+    ...(envRegion ? [envRegion] : []),
+    ...ASIA_PACIFIC_REGION_PRIORITY,
+  ];
+
+  // Pick the closest Asia-Pacific region that is ACTUALLY online right now
+  let pickedRegion: string | null = null;
+  if (onlineRegions.length > 0) {
+    pickedRegion = desiredRegions.find((slug) => onlineRegions.includes(slug)) ?? null;
+  } else {
+    pickedRegion = envRegion || 'singapore';
+  }
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 3500);
 
   try {
+    const requestBody: Record<string, unknown> = {
+      initiator_client: userId,
+      ttl: 3600,
+    };
+
+    if (pickedRegion) {
+      // Use fixed_region when verified online via /regions, else soft preferred_region
+      if (onlineRegions.includes(pickedRegion)) {
+        requestBody.fixed_region = pickedRegion;
+      } else {
+        requestBody.preferred_region = pickedRegion;
+      }
+    }
+
     const res = await fetch('https://turnix.io/api/v1/credentials/ice', {
       method: 'POST',
       headers: {
@@ -134,17 +278,15 @@ async function fetchTurnixTurnServers(
         'Content-Type': 'application/json',
         ...(clientIp ? { 'X-TURN-CLIENT-IP': clientIp } : {}),
       },
-      body: JSON.stringify({
-        initiator_client: userId,
-        ttl: 3600,
-        preferred_region: process.env.TURNIX_REGION?.trim() || 'singapore',
-      }),
+      body: JSON.stringify(requestBody),
       cache: 'no-store',
       signal: controller.signal,
     });
     clearTimeout(timeout);
 
-    if (!res.ok) return [];
+    if (!res.ok) {
+      return { servers: [], onlineRegions, pickedRegion, isAsia: false };
+    }
 
     const data = (await res.json().catch(() => ({}))) as {
       iceServers?: RTCIceServer[];
@@ -157,30 +299,23 @@ async function fetchTurnixTurnServers(
         ? data.ice_servers
         : [];
 
-    return rawList
+    const servers = rawList
       .filter(
         (item): item is RTCIceServer =>
           Boolean(item && typeof item === 'object' && 'urls' in item)
       )
       .map((item) => {
         if (!Array.isArray(item.urls)) return item;
-        // Prefer UDP over TCP to avoid TCP head-of-line blocking audio stalls
-        const sortedUrls = [...item.urls].sort((a, b) => {
-          const score = (u: string) => {
-            const lower = u.toLowerCase();
-            if (lower.startsWith('stun:')) return 0;
-            if (lower.includes('transport=udp') || (!lower.includes('transport=tcp') && lower.startsWith('turn:'))) {
-              return 1;
-            }
-            return 2;
-          };
-          return score(a) - score(b);
-        });
-        return { ...item, urls: sortedUrls };
+        return { ...item, urls: sortTurnUrlsPreferUdp(item.urls) };
       });
+
+    const allUrls = servers.flatMap((s) => (Array.isArray(s.urls) ? s.urls : [s.urls]));
+    const isAsia = allUrls.some((u) => typeof u === 'string' && isAsiaPacificTurnUrl(u));
+
+    return { servers, onlineRegions, pickedRegion, isAsia };
   } catch {
     clearTimeout(timeout);
-    return [];
+    return { servers: [], onlineRegions, pickedRegion, isAsia: false };
   }
 }
 
@@ -241,7 +376,7 @@ export async function GET(request: Request) {
   const clientIp = forwardedFor ? forwardedFor.split(',')[0]?.trim() || null : null;
 
   // Fetch configured TURN providers in parallel so ICE can pick the lowest-latency route
-  const [cloudflareTurns, turnixTurns, meteredTurns] = await Promise.all([
+  const [cloudflareTurns, turnixResult, meteredTurns] = await Promise.all([
     fetchCloudflareTurnServers(),
     fetchTurnixTurnServers(clientIp, auth.profile.id),
     fetchMeteredTurnServers(),
@@ -266,33 +401,44 @@ export async function GET(request: Request) {
     return NextResponse.json(payload, { headers: { 'Cache-Control': 'no-store' } });
   }
 
-  // Priority 2: Race Turnix (Singapore, 10GB/mo) alongside Metered/Static TURN so WebRTC ICE
-  // automatically picks whichever relay has the lowest RTT on the user's Vietnam ISP!
-  const turnixTurnOnly = extractTurnOnly(turnixTurns);
+  // Priority 2: Prefer Asia-Pacific relays first.
+  // If Turnix's Singapore/Korea/Australia node is online, put Turnix first.
+  // If Turnix fell back to Europe/US (e.g. eu-central.turnix.io ~350ms from Vietnam),
+  // put Metered/Static TURN FIRST so closer global relays win over Germany!
+  const turnixTurnOnly = extractTurnOnly(turnixResult.servers);
   const meteredTurnOnly = extractTurnOnly(meteredTurns);
   const staticTurnOnly = extractTurnOnly(staticTurns);
+  const secondaryTurn =
+    meteredTurnOnly.length > 0 ? meteredTurnOnly.slice(0, 1) : staticTurnOnly.slice(0, 1);
 
-  const combinedTurns: RTCIceServer[] = [
-    ...turnixTurnOnly.slice(0, 1),
-    ...(meteredTurnOnly.length > 0 ? meteredTurnOnly.slice(0, 1) : staticTurnOnly.slice(0, 1)),
-  ];
+  const combinedTurns: RTCIceServer[] = turnixResult.isAsia
+    ? [...turnixTurnOnly.slice(0, 1), ...secondaryTurn]
+    : [...secondaryTurn, ...turnixTurnOnly.slice(0, 1)];
 
   const hasTurnix = turnixTurnOnly.length > 0;
   const hasMetered = meteredTurnOnly.length > 0;
   const hasStatic = staticTurnOnly.length > 0;
 
-  const turnProvider: TurnProvider = hasTurnix
-    ? 'turnix'
-    : hasMetered
-      ? 'metered'
-      : hasStatic
-        ? 'static'
-        : 'none';
+  const turnProvider: TurnProvider =
+    turnixResult.isAsia && hasTurnix
+      ? 'turnix'
+      : hasMetered
+        ? 'metered'
+        : hasStatic
+          ? 'static'
+          : hasTurnix
+            ? 'turnix'
+            : 'none';
 
   const payload: IceServersResponse = {
     iceServers: [...stunServers, ...combinedTurns],
     hasTurn: combinedTurns.length > 0,
     turnProvider,
+    diagnostics: {
+      turnixOnlineRegions: turnixResult.onlineRegions,
+      turnixPickedRegion: turnixResult.pickedRegion,
+      turnixIsAsia: turnixResult.isAsia,
+    },
   };
 
   return NextResponse.json(payload, {
