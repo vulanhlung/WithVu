@@ -9,6 +9,9 @@ import {
   Minimize,
   RotateCcw,
   Download,
+  Mic,
+  AlertTriangle,
+  X,
 } from 'lucide-react';
 import { ParticipantTile } from '@/components/call/ParticipantTile';
 import { ScreenShareStage } from '@/components/call/ScreenShareStage';
@@ -16,7 +19,11 @@ import { RemoteAudioPlayer } from '@/components/call/RemoteAudioPlayer';
 import { LiveCaptionsOverlay } from '@/components/call/LiveCaptionsOverlay';
 import type { RoomParticipantSummary } from '@/types/database';
 import type { RemotePeerSnapshot } from '@/lib/webrtc/peer-manager';
-import type { ScreenSharePreset } from '@/lib/webrtc/media-controller';
+import {
+  isStandalonePwa,
+  type MediaPermissionState,
+  type ScreenSharePreset,
+} from '@/lib/webrtc/media-controller';
 import type {
   CaptionEngine,
   CaptionLanguage,
@@ -39,6 +46,8 @@ interface CallStageProps {
   watchingScreenUserId: string | null;
   remotePeers: Map<string, RemotePeerSnapshot>;
   hasTurn: boolean;
+  micPermissionState: MediaPermissionState;
+  onRequestMicAccess: () => void;
   screenSharePreset: ScreenSharePreset;
   onChangeScreenPreset: (preset: ScreenSharePreset) => void;
   captionsVisible: boolean;
@@ -77,6 +86,8 @@ export function CallStage({
   watchingScreenUserId,
   remotePeers,
   hasTurn,
+  micPermissionState,
+  onRequestMicAccess,
   screenSharePreset,
   onChangeScreenPreset,
   captionsVisible,
@@ -100,6 +111,18 @@ export function CallStage({
   const [zoomedUserId, setZoomedUserId] = useState<string | null>(null);
   const [lastSpeakerId, setLastSpeakerId] = useState<string>(selfUserId);
   const [stageFullscreen, setStageFullscreen] = useState(false);
+  const [dismissedMicBanner, setDismissedMicBanner] = useState(false);
+  const [runningAsPwa, setRunningAsPwa] = useState(false);
+
+  useEffect(() => {
+    setRunningAsPwa(isStandalonePwa());
+  }, []);
+
+  useEffect(() => {
+    if (micPermissionState === 'granted' || micEnabled) {
+      setDismissedMicBanner(false);
+    }
+  }, [micEnabled, micPermissionState]);
 
   // Track the most recent active speaker for Speaker Spotlight mode (REQ-057)
   useEffect(() => {
@@ -225,6 +248,67 @@ export function CallStage({
     >
       {/* Persistent room-level audio playback for all remote peers */}
       <RemoteAudioPlayer remotePeers={remotePeers} localDeafened={deafened} />
+
+      {/* Gesture-safe Microphone permission banner (especially helpful on Mobile PWA) */}
+      {!micEnabled &&
+        !dismissedMicBanner &&
+        (micPermissionState === 'prompt' || micPermissionState === 'denied') && (
+          <div
+            className={`mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-2xl border px-3.5 py-2.5 text-xs ${
+              micPermissionState === 'denied'
+                ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                : 'border-[#F97316]/45 bg-[#F97316]/10 text-[var(--text-primary)]'
+            }`}
+          >
+            <div className="flex min-w-0 flex-1 items-start gap-2">
+              {micPermissionState === 'denied' ? (
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              ) : (
+                <Mic className="mt-0.5 h-4 w-4 shrink-0 text-[#F97316]" />
+              )}
+              <div className="min-w-0 leading-relaxed">
+                {micPermissionState === 'prompt' ? (
+                  <span>
+                    <strong>Cấp quyền Micro để nói chuyện:</strong> Bấm nút bên cạnh để mở hộp thoại
+                    cho phép Micro ngay trong ứng dụng.
+                  </span>
+                ) : runningAsPwa ? (
+                  <span>
+                    <strong>App đang bị chặn Micro:</strong> Mở <strong>Chrome</strong> → vào{' '}
+                    <span className="font-mono text-amber-300">with-vu-rc43.vercel.app</span> → bấm
+                    biểu tượng cài đặt cạnh địa chỉ web → <strong>Quyền</strong> → bật{' '}
+                    <strong>Micro</strong> (hoặc giữ icon App → Thông tin ứng dụng → Quyền).
+                  </span>
+                ) : (
+                  <span>
+                    <strong>Trình duyệt đang chặn Micro:</strong> Bấm biểu tượng ổ khóa / cài đặt
+                    ngay bên trái thanh địa chỉ → chọn <strong>Quyền</strong> → bật{' '}
+                    <strong>Micro</strong> rồi bấm Thử lại.
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onRequestMicAccess}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl bg-[#F97316] px-3 text-xs font-semibold text-white transition-colors hover:bg-[#EA580C]"
+              >
+                <Mic className="h-3.5 w-3.5" />
+                <span>{micPermissionState === 'denied' ? 'Thử lại' : 'Cho phép Micro'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setDismissedMicBanner(true)}
+                aria-label="Ẩn thông báo quyền micro"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-black/20 hover:text-[var(--text-primary)]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
       {/* Top personal layout & screen-share selector bar (REQ-040, 043, 044, 056–062) */}
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">

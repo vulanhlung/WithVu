@@ -754,6 +754,10 @@ export function WorkspaceShell({
               watchingScreenUserId={call.watchingScreenUserId}
               remotePeers={call.remotePeers}
               hasTurn={call.hasTurn}
+              micPermissionState={call.micPermissionState}
+              onRequestMicAccess={() => {
+                void call.toggleMic();
+              }}
               screenSharePreset={call.screenSharePreset}
               onChangeScreenPreset={(preset) => {
                 void call.setScreenSharePreset(preset);

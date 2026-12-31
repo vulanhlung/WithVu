@@ -4,9 +4,42 @@
  * - Camera: Target 720p @ 30fps (REQ-050), OFF by default on join (REQ-051)
  */
 
+export type MediaPermissionState = 'granted' | 'prompt' | 'denied' | 'unknown';
+
+export function isStandalonePwa(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    window.matchMedia('(display-mode: standalone)').matches ||
+    Boolean((window.navigator as Navigator & { standalone?: boolean }).standalone)
+  );
+}
+
+export function isMobileBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+}
+
+export async function getMicrophonePermissionState(): Promise<MediaPermissionState> {
+  if (typeof navigator === 'undefined' || !navigator.permissions?.query) {
+    return 'unknown';
+  }
+  try {
+    const status = await navigator.permissions.query({
+      name: 'microphone' as PermissionName,
+    });
+    if (status.state === 'granted' || status.state === 'prompt' || status.state === 'denied') {
+      return status.state;
+    }
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
 export interface AudioAcquireResult {
   track: MediaStreamTrack | null;
   errorMessage: string | null;
+  denied?: boolean;
 }
 
 export interface CameraAcquireResult {
@@ -32,7 +65,10 @@ export function mapMediaErrorToVietnamese(
     kind === 'audio' ? 'micro' : kind === 'video' ? 'camera' : 'chia sẻ màn hình';
 
   if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-    return `Trình duyệt chưa được cấp quyền ${deviceLabel}. Hãy cho phép quyền trong thanh địa chỉ.`;
+    if (isStandalonePwa()) {
+      return `Ứng dụng chưa có quyền ${deviceLabel}. Hãy mở Chrome → vào with-vu-rc43.vercel.app → bấm biểu tượng cài đặt cạnh địa chỉ web → Quyền → bật ${deviceLabel}.`;
+    }
+    return `Trình duyệt chưa được cấp quyền ${deviceLabel}. Hãy bấm biểu tượng ổ khóa / cài đặt cạnh thanh địa chỉ để cho phép.`;
   }
   if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
     return `Không tìm thấy thiết bị ${deviceLabel} trên máy của bạn.`;
@@ -61,11 +97,32 @@ export async function acquireMicrophoneTrack(): Promise<AudioAcquireResult> {
       video: false,
     });
     const track = stream.getAudioTracks()[0] ?? null;
-    return { track, errorMessage: null };
+    return { track, errorMessage: null, denied: false };
   } catch (err) {
+    const name = err instanceof Error ? err.name : '';
+    // Retry with minimal constraint on stricter mobile WebViews / vendor Android browsers
+    if (name === 'OverconstrainedError' || name === 'TypeError') {
+      try {
+        const fallbackStream = await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: false,
+        });
+        const track = fallbackStream.getAudioTracks()[0] ?? null;
+        return { track, errorMessage: null, denied: false };
+      } catch (fallbackErr) {
+        const fbName = fallbackErr instanceof Error ? fallbackErr.name : '';
+        return {
+          track: null,
+          errorMessage: mapMediaErrorToVietnamese(fallbackErr, 'audio'),
+          denied: fbName === 'NotAllowedError' || fbName === 'PermissionDeniedError',
+        };
+      }
+    }
+
     return {
       track: null,
       errorMessage: mapMediaErrorToVietnamese(err, 'audio'),
+      denied: name === 'NotAllowedError' || name === 'PermissionDeniedError',
     };
   }
 }

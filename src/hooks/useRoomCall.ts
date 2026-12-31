@@ -10,8 +10,11 @@ import {
   acquireMicrophoneTrack,
   acquireScreenShareStream,
   applyScreenSharePresetToTrack,
+  getMicrophonePermissionState,
+  isMobileBrowser,
   stopStreamSafely,
   stopTrackSafely,
+  type MediaPermissionState,
   type ScreenSharePreset,
 } from '@/lib/webrtc/media-controller';
 import { PeerManager, type RemotePeerSnapshot } from '@/lib/webrtc/peer-manager';
@@ -57,6 +60,7 @@ export function useRoomCall({
   const [connectionQuality, setConnectionQuality] =
     useState<ConnectionQualitySnapshot>(IDLE_QUALITY);
   const [hasTurn, setHasTurn] = useState(false);
+  const [micPermissionState, setMicPermissionState] = useState<MediaPermissionState>('unknown');
   const [screenSharePreset, setScreenSharePresetState] = useState<ScreenSharePreset>('detail');
   const [cameraBusy, setCameraBusy] = useState(false);
   const [screenBusy, setScreenBusy] = useState(false);
@@ -154,17 +158,35 @@ export function useRoomCall({
 
     peerManagerRef.current = manager;
 
-    // Start fetching ICE/TURN config and microphone permission immediately in parallel
+    // Start fetching ICE/TURN config and check microphone permission safely in parallel
     const iceConfigPromise = fetchDynamicIceConfig();
-    const micPromise = acquireMicrophoneTrack();
+    const micPromise = (async () => {
+      const permState = await getMicrophonePermissionState();
+      if (cancelled) return { track: null, errorMessage: null, denied: false };
 
-    void micPromise.then(({ track, errorMessage }) => {
+      setMicPermissionState(permState);
+
+      if (permState === 'denied') {
+        return { track: null, errorMessage: null, denied: true };
+      }
+
+      // On mobile browsers/PWA, if permission hasn't been granted yet ('prompt'),
+      // wait for an explicit tap on the in-app Mic prompt button so the OS dialog is never suppressed.
+      if (permState === 'prompt' && isMobileBrowser()) {
+        return { track: null, errorMessage: null, denied: false };
+      }
+
+      return acquireMicrophoneTrack();
+    })();
+
+    void micPromise.then(({ track, errorMessage, denied }) => {
       if (cancelled) {
         stopTrackSafely(track);
         return;
       }
 
       if (track) {
+        setMicPermissionState('granted');
         audioTrackRef.current = track;
         setLocalAudioTrack(track);
         track.enabled = !deafenedRef.current;
@@ -179,6 +201,9 @@ export function useRoomCall({
         });
       } else {
         setMicEnabled(false);
+        if (denied) {
+          setMicPermissionState('denied');
+        }
         if (errorMessage) {
           notifyRef.current(errorMessage, 'error');
         }
@@ -324,11 +349,15 @@ export function useRoomCall({
     if (!roomId || !peerManagerRef.current) return;
 
     if (!micEnabled && !audioTrackRef.current) {
-      const { track, errorMessage } = await acquireMicrophoneTrack();
+      const { track, errorMessage, denied } = await acquireMicrophoneTrack();
       if (!track) {
+        if (denied) {
+          setMicPermissionState('denied');
+        }
         if (errorMessage) notifyRef.current(errorMessage, 'error');
         return;
       }
+      setMicPermissionState('granted');
       audioTrackRef.current = track;
       setLocalAudioTrack(track);
       track.enabled = true;
@@ -558,6 +587,7 @@ export function useRoomCall({
     remotePeers,
     connectionQuality,
     hasTurn,
+    micPermissionState,
     screenSharePreset,
     toggleMic,
     toggleDeafen,
