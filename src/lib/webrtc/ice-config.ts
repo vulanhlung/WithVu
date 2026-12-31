@@ -58,32 +58,36 @@ export async function fetchDynamicIceConfig(): Promise<{
     return { rtcConfig: fallbackConfig, hasTurn: fallbackHasTurn };
   }
 
-  try {
+  for (let attempt = 0; attempt < 2; attempt++) {
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 2500);
-    const res = await fetch('/api/webrtc/ice-servers', {
-      cache: 'no-store',
-      signal: controller.signal,
-    });
-    window.clearTimeout(timer);
+    const timeoutMs = attempt === 0 ? 6500 : 3500;
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch('/api/webrtc/ice-servers', {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      window.clearTimeout(timer);
 
-    if (!res.ok) {
-      return { rtcConfig: fallbackConfig, hasTurn: fallbackHasTurn };
-    }
+      if (!res.ok) {
+        continue;
+      }
 
-    const data = (await res.json()) as {
-      iceServers?: RTCIceServer[];
-      hasTurn?: boolean;
-    };
-
-    if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
-      return {
-        rtcConfig: getRtcConfiguration(data.iceServers),
-        hasTurn: Boolean(data.hasTurn),
+      const data = (await res.json()) as {
+        iceServers?: RTCIceServer[];
+        hasTurn?: boolean;
       };
+
+      if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+        return {
+          rtcConfig: getRtcConfiguration(data.iceServers),
+          hasTurn: Boolean(data.hasTurn),
+        };
+      }
+    } catch {
+      window.clearTimeout(timer);
+      // Retry once before falling back to STUN-only config
     }
-  } catch {
-    // Fall back to default STUN config immediately
   }
 
   return { rtcConfig: fallbackConfig, hasTurn: fallbackHasTurn };

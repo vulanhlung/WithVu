@@ -178,7 +178,7 @@ async function fetchTurnixOnlineRegions(apiToken: string): Promise<string[]> {
   }
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 2500);
+  const timeout = setTimeout(() => controller.abort(), 1200);
 
   try {
     const res = await fetch('https://turnix.io/api/v1/regions', {
@@ -224,52 +224,22 @@ async function fetchTurnixOnlineRegions(apiToken: string): Promise<string[]> {
   }
 }
 
-async function fetchTurnixTurnServers(
+async function requestTurnixIceCredentials(
+  apiToken: string,
   clientIp: string | null,
-  userId: string
-): Promise<{
-  servers: RTCIceServer[];
-  onlineRegions: string[];
-  pickedRegion: string | null;
-  isAsia: boolean;
-}> {
-  const apiToken = process.env.TURNIX_API_TOKEN?.trim();
-  if (!apiToken) {
-    return { servers: [], onlineRegions: [], pickedRegion: null, isAsia: false };
-  }
-
-  const onlineRegions = await fetchTurnixOnlineRegions(apiToken);
-  const envRegion = process.env.TURNIX_REGION?.trim().toLowerCase();
-  const desiredRegions = [
-    ...(envRegion ? [envRegion] : []),
-    ...ASIA_PACIFIC_REGION_PRIORITY,
-  ];
-
-  // Pick the closest Asia-Pacific region that is ACTUALLY online right now
-  let pickedRegion: string | null = null;
-  if (onlineRegions.length > 0) {
-    pickedRegion = desiredRegions.find((slug) => onlineRegions.includes(slug)) ?? null;
-  } else {
-    pickedRegion = envRegion || 'singapore';
-  }
-
+  userId: string,
+  preferredRegion: string | null,
+  timeoutMs = 2500
+): Promise<RTCIceServer[]> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 3500);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const requestBody: Record<string, unknown> = {
       initiator_client: userId,
       ttl: 3600,
+      ...(preferredRegion ? { preferred_region: preferredRegion } : {}),
     };
-
-    if (pickedRegion) {
-      // Use fixed_region when verified online via /regions, else soft preferred_region
-      if (onlineRegions.includes(pickedRegion)) {
-        requestBody.fixed_region = pickedRegion;
-      } else {
-        requestBody.preferred_region = pickedRegion;
-      }
-    }
 
     const res = await fetch('https://turnix.io/api/v1/credentials/ice', {
       method: 'POST',
@@ -284,9 +254,7 @@ async function fetchTurnixTurnServers(
     });
     clearTimeout(timeout);
 
-    if (!res.ok) {
-      return { servers: [], onlineRegions, pickedRegion, isAsia: false };
-    }
+    if (!res.ok) return [];
 
     const data = (await res.json().catch(() => ({}))) as {
       iceServers?: RTCIceServer[];
@@ -299,7 +267,7 @@ async function fetchTurnixTurnServers(
         ? data.ice_servers
         : [];
 
-    const servers = rawList
+    return rawList
       .filter(
         (item): item is RTCIceServer =>
           Boolean(item && typeof item === 'object' && 'urls' in item)
@@ -308,15 +276,83 @@ async function fetchTurnixTurnServers(
         if (!Array.isArray(item.urls)) return item;
         return { ...item, urls: sortTurnUrlsPreferUdp(item.urls) };
       });
-
-    const allUrls = servers.flatMap((s) => (Array.isArray(s.urls) ? s.urls : [s.urls]));
-    const isAsia = allUrls.some((u) => typeof u === 'string' && isAsiaPacificTurnUrl(u));
-
-    return { servers, onlineRegions, pickedRegion, isAsia };
   } catch {
     clearTimeout(timeout);
-    return { servers: [], onlineRegions, pickedRegion, isAsia: false };
+    return [];
   }
+}
+
+async function fetchTurnixTurnServers(
+  clientIp: string | null,
+  userId: string
+): Promise<{
+  servers: RTCIceServer[];
+  onlineRegions: string[];
+  pickedRegion: string | null;
+  isAsia: boolean;
+}> {
+  const apiToken = process.env.TURNIX_API_TOKEN?.trim();
+  if (!apiToken) {
+    return { servers: [], onlineRegions: [], pickedRegion: null, isAsia: false };
+  }
+
+  const envRegion = process.env.TURNIX_REGION?.trim().toLowerCase();
+  const desiredRegions = [
+    ...(envRegion ? [envRegion] : []),
+    ...ASIA_PACIFIC_REGION_PRIORITY,
+  ];
+
+  // Use cached online Asia region immediately if warm; otherwise default to 'singapore'
+  // and query /regions IN PARALLEL so we never add sequential latency that triggers client timeouts!
+  const cachedOnline =
+    turnixRegionsCache && turnixRegionsCache.expiresAt > Date.now()
+      ? turnixRegionsCache.onlineSlugs
+      : [];
+  const initialRegion =
+    cachedOnline.length > 0
+      ? (desiredRegions.find((slug) => cachedOnline.includes(slug)) ?? null)
+      : envRegion || 'singapore';
+
+  const [initialServers, onlineRegions] = await Promise.all([
+    requestTurnixIceCredentials(apiToken, clientIp, userId, initialRegion, 2500),
+    fetchTurnixOnlineRegions(apiToken),
+  ]);
+
+  let servers = initialServers;
+  let pickedRegion = initialRegion;
+
+  const hasAsiaUrl = (list: RTCIceServer[]) =>
+    list
+      .flatMap((s) => (Array.isArray(s.urls) ? s.urls : [s.urls]))
+      .some((u) => typeof u === 'string' && isAsiaPacificTurnUrl(u));
+
+  // If the first request fell back to Europe/US, check if another Asia-Pacific region
+  // (e.g. korea or australia) is online and retry once — ALWAYS keeping initialServers as fallback.
+  if (!hasAsiaUrl(servers) && onlineRegions.length > 0) {
+    const altAsiaRegion = desiredRegions.find(
+      (slug) => slug !== initialRegion && onlineRegions.includes(slug)
+    );
+    if (altAsiaRegion) {
+      const retryServers = await requestTurnixIceCredentials(
+        apiToken,
+        clientIp,
+        userId,
+        altAsiaRegion,
+        1500
+      );
+      if (retryServers.length > 0) {
+        servers = retryServers;
+        pickedRegion = altAsiaRegion;
+      }
+    }
+  }
+
+  return {
+    servers,
+    onlineRegions,
+    pickedRegion,
+    isAsia: hasAsiaUrl(servers),
+  };
 }
 
 async function fetchMeteredTurnServers(): Promise<RTCIceServer[]> {
