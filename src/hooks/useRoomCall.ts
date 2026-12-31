@@ -37,6 +37,7 @@ const IDLE_QUALITY: ConnectionQualitySnapshot = {
   peerCount: 0,
   routeType: 'unknown',
   protocol: 'unknown',
+  relayHost: null,
 };
 
 export function useRoomCall({

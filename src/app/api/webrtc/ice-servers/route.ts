@@ -1,6 +1,5 @@
 import { NextResponse } from 'next/server';
 import { requireApprovedUser } from '@/lib/supabase/require-auth';
-import { getDefaultStunServers } from '@/lib/webrtc/ice-config';
 
 type TurnProvider = 'cloudflare' | 'turnix' | 'metered' | 'static' | 'none';
 
@@ -230,59 +229,69 @@ async function fetchMeteredTurnServers(): Promise<RTCIceServer[]> {
   }
 }
 
-function containsTurnServer(servers: RTCIceServer[]): boolean {
-  return servers.some((server) => {
-    const list = Array.isArray(server.urls) ? server.urls : [server.urls];
-    return list.some((u) => typeof u === 'string' && /^turns?:/i.test(u));
-  });
-}
-
 export async function GET(request: Request) {
   const auth = await requireApprovedUser();
   if (!auth.ok) return auth.response;
 
-  const stunServers = getDefaultStunServers();
+  const stunServers: RTCIceServer[] = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+  ];
   const forwardedFor = request.headers.get('x-forwarded-for');
   const clientIp = forwardedFor ? forwardedFor.split(',')[0]?.trim() || null : null;
 
-  // Priority 1: Cloudflare Realtime TURN (1 TB/month free allowance)
-  const cloudflareTurns = await fetchCloudflareTurnServers();
-  if (containsTurnServer(cloudflareTurns)) {
+  // Fetch configured TURN providers in parallel so ICE can pick the lowest-latency route
+  const [cloudflareTurns, turnixTurns, meteredTurns] = await Promise.all([
+    fetchCloudflareTurnServers(),
+    fetchTurnixTurnServers(clientIp, auth.profile.id),
+    fetchMeteredTurnServers(),
+  ]);
+  const staticTurns = getStaticTurnServers();
+
+  // Keep only actual TURN entries from provider responses (avoid duplicate STUN bloat > 5 servers)
+  const extractTurnOnly = (list: RTCIceServer[]) =>
+    list.filter((s) => {
+      const urls = Array.isArray(s.urls) ? s.urls : [s.urls];
+      return urls.some((u) => typeof u === 'string' && /^turns?:/i.test(u));
+    });
+
+  // Priority 1: Cloudflare Realtime TURN (1 TB/mo)
+  const cfTurnOnly = extractTurnOnly(cloudflareTurns);
+  if (cfTurnOnly.length > 0) {
     const payload: IceServersResponse = {
-      iceServers: [...cloudflareTurns, ...stunServers],
+      iceServers: [...stunServers, ...cfTurnOnly],
       hasTurn: true,
       turnProvider: 'cloudflare',
     };
     return NextResponse.json(payload, { headers: { 'Cache-Control': 'no-store' } });
   }
 
-  // Priority 2: Turnix.io Free Tier (10 GB/month, no credit card required)
-  const turnixTurns = await fetchTurnixTurnServers(clientIp, auth.profile.id);
-  if (containsTurnServer(turnixTurns)) {
-    const payload: IceServersResponse = {
-      iceServers: [...turnixTurns, ...stunServers],
-      hasTurn: true,
-      turnProvider: 'turnix',
-    };
-    return NextResponse.json(payload, { headers: { 'Cache-Control': 'no-store' } });
-  }
+  // Priority 2: Race Turnix (Singapore, 10GB/mo) alongside Metered/Static TURN so WebRTC ICE
+  // automatically picks whichever relay has the lowest RTT on the user's Vietnam ISP!
+  const turnixTurnOnly = extractTurnOnly(turnixTurns);
+  const meteredTurnOnly = extractTurnOnly(meteredTurns);
+  const staticTurnOnly = extractTurnOnly(staticTurns);
 
-  // Priority 3: Metered Dynamic API or Static TURN (Metered / Backup)
-  const meteredTurns = await fetchMeteredTurnServers();
-  const staticTurns = getStaticTurnServers();
-  const iceServers: RTCIceServer[] = [...stunServers, ...meteredTurns, ...staticTurns];
+  const combinedTurns: RTCIceServer[] = [
+    ...turnixTurnOnly.slice(0, 1),
+    ...(meteredTurnOnly.length > 0 ? meteredTurnOnly.slice(0, 1) : staticTurnOnly.slice(0, 1)),
+  ];
 
-  const hasMetered = containsTurnServer(meteredTurns);
-  const hasStatic = containsTurnServer(staticTurns);
-  const turnProvider: TurnProvider = hasMetered
-    ? 'metered'
-    : hasStatic
-      ? 'static'
-      : 'none';
+  const hasTurnix = turnixTurnOnly.length > 0;
+  const hasMetered = meteredTurnOnly.length > 0;
+  const hasStatic = staticTurnOnly.length > 0;
+
+  const turnProvider: TurnProvider = hasTurnix
+    ? 'turnix'
+    : hasMetered
+      ? 'metered'
+      : hasStatic
+        ? 'static'
+        : 'none';
 
   const payload: IceServersResponse = {
-    iceServers,
-    hasTurn: hasMetered || hasStatic,
+    iceServers: [...stunServers, ...combinedTurns],
+    hasTurn: combinedTurns.length > 0,
     turnProvider,
   };
 

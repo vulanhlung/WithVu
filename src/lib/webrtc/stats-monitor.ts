@@ -9,6 +9,7 @@ export interface ConnectionQualitySnapshot {
   peerCount: number;
   routeType: ConnectionRouteType;
   protocol: TransportProtocol;
+  relayHost: string | null;
 }
 
 interface CandidateStatLike {
@@ -16,11 +17,21 @@ interface CandidateStatLike {
   type: string;
   candidateType?: string;
   protocol?: string;
+  relayProtocol?: string;
+  url?: string;
+}
+
+function extractHostFromTurnUrl(url?: string): string | null {
+  if (!url) return null;
+  const cleaned = url.replace(/^turns?:/i, '').split('?')[0] ?? '';
+  const host = cleaned.split(':')[0]?.trim();
+  return host || null;
 }
 
 /**
- * Samples RTCPeerConnection.getStats() across active peer connections
- * to compute RTT (ms), inbound packet loss (%), P2P vs TURN relay route, and UDP/TCP transport.
+ * Samples RTCPeerConnection.getStats() across active peer connections using the W3C
+ * `transport.selectedCandidatePairId` source of truth for accurate RTT, packet loss,
+ * P2P vs TURN relay detection, UDP/TCP protocol, and active relay server hostname.
  */
 export async function measureConnectionQuality(
   peers: Iterable<RTCPeerConnection>
@@ -34,6 +45,7 @@ export async function measureConnectionQuality(
       peerCount: 0,
       routeType: 'unknown',
       protocol: 'unknown',
+      relayHost: null,
     };
   }
 
@@ -45,6 +57,7 @@ export async function measureConnectionQuality(
   let sawDirect = false;
   let sawTcp = false;
   let sawUdp = false;
+  let activeRelayHost: string | null = null;
 
   await Promise.all(
     list.map(async (pc) => {
@@ -52,7 +65,9 @@ export async function measureConnectionQuality(
       try {
         const stats = await pc.getStats();
         const candidates = new Map<string, CandidateStatLike>();
-        let selectedPair: Record<string, unknown> | null = null;
+        const candidatePairs = new Map<string, Record<string, unknown>>();
+        let selectedPairId: string | null = null;
+        let nominatedPair: Record<string, unknown> | null = null;
         let fallbackPair: Record<string, unknown> | null = null;
 
         stats.forEach((report) => {
@@ -60,12 +75,22 @@ export async function measureConnectionQuality(
             candidates.set(report.id, report as unknown as CandidateStatLike);
           }
 
-          if (report.type === 'candidate-pair' && 'state' in report && report.state === 'succeeded') {
+          if (report.type === 'transport') {
             const rec = report as unknown as Record<string, unknown>;
-            if (rec.nominated === true) {
-              selectedPair = rec;
-            } else if (!fallbackPair) {
-              fallbackPair = rec;
+            if (typeof rec.selectedCandidatePairId === 'string') {
+              selectedPairId = rec.selectedCandidatePairId;
+            }
+          }
+
+          if (report.type === 'candidate-pair') {
+            const rec = report as unknown as Record<string, unknown>;
+            candidatePairs.set(report.id, rec);
+            if (rec.state === 'succeeded') {
+              if (rec.nominated === true) {
+                nominatedPair = rec;
+              } else if (!fallbackPair) {
+                fallbackPair = rec;
+              }
             }
           }
 
@@ -79,7 +104,11 @@ export async function measureConnectionQuality(
           }
         });
 
-        const pair = (selectedPair ?? fallbackPair) as Record<string, unknown> | null;
+        const pair =
+          (selectedPairId ? candidatePairs.get(selectedPairId) : null) ??
+          nominatedPair ??
+          fallbackPair;
+
         if (pair) {
           if (typeof pair.currentRoundTripTime === 'number') {
             rttSum += pair.currentRoundTripTime * 1000;
@@ -99,12 +128,22 @@ export async function measureConnectionQuality(
             localCand?.candidateType === 'relay' || remoteCand?.candidateType === 'relay';
           if (isRelay) {
             sawRelay = true;
+            if (!activeRelayHost) {
+              activeRelayHost =
+                extractHostFromTurnUrl(localCand?.url) ??
+                extractHostFromTurnUrl(remoteCand?.url);
+            }
           } else if (localCand || remoteCand) {
             sawDirect = true;
           }
 
-          const proto = (localCand?.protocol || remoteCand?.protocol || '').toLowerCase();
-          if (proto === 'tcp') sawTcp = true;
+          const proto = (
+            localCand?.relayProtocol ||
+            localCand?.protocol ||
+            remoteCand?.protocol ||
+            ''
+          ).toLowerCase();
+          if (proto === 'tcp' || proto === 'tls') sawTcp = true;
           else if (proto === 'udp') sawUdp = true;
         }
       } catch {
@@ -139,5 +178,6 @@ export async function measureConnectionQuality(
     peerCount: list.length,
     routeType,
     protocol,
+    relayHost: activeRelayHost,
   };
 }

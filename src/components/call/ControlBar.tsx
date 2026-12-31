@@ -1,5 +1,6 @@
 'use client';
 
+import { useState } from 'react';
 import {
   Mic,
   MicOff,
@@ -58,6 +59,8 @@ export function ControlBar({
   onToggleAiMemory,
   onLeave,
 }: ControlBarProps) {
+  const [showStatsPopover, setShowStatsPopover] = useState(false);
+
   const qualityMeta =
     connectionQuality.level === 'poor'
       ? { label: 'Kết nối yếu', color: 'text-red-400', Icon: SignalLow }
@@ -82,19 +85,67 @@ export function ControlBar({
       style={{ paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))' }}
       className="fixed bottom-3 left-1/2 z-20 flex max-w-[96vw] -translate-x-1/2 items-center gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-3 pt-2 shadow-2xl backdrop-blur-md sm:bottom-4 sm:gap-2.5 sm:px-4 sm:py-2.5"
     >
-      {/* Connection quality indicator (REQ-038) — compact icon on mobile, full label on desktop */}
-      <div
-        title={qualityTitle}
-        className="flex h-11 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 text-xs font-medium"
-      >
-        <QualityIcon className={`h-4 w-4 ${qualityMeta.color}`} />
-        <span className="hidden text-[var(--text-secondary)] sm:inline">
-          {connectionQuality.peerCount === 0
-            ? 'Sẵn sàng'
-            : connectionQuality.rttMs !== null
-              ? `${connectionQuality.rttMs}ms`
-              : qualityMeta.label}
-        </span>
+      {/* Clickable connection quality indicator (shows live P2P/TURN, UDP/TCP & relay host on tap) */}
+      <div className="relative">
+        <button
+          type="button"
+          onClick={() => setShowStatsPopover((prev) => !prev)}
+          title={qualityTitle}
+          aria-label="Xem thông số đường truyền cuộc gọi"
+          className="flex h-11 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] px-2.5 text-xs font-medium transition-colors hover:border-[#F97316]"
+        >
+          <QualityIcon className={`h-4 w-4 ${qualityMeta.color}`} />
+          <span className="hidden text-[var(--text-secondary)] sm:inline">
+            {connectionQuality.peerCount === 0
+              ? 'Sẵn sàng'
+              : connectionQuality.rttMs !== null
+                ? `${connectionQuality.rttMs}ms`
+                : qualityMeta.label}
+          </span>
+        </button>
+
+        {showStatsPopover && (
+          <div className="absolute bottom-full left-0 mb-2 w-64 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-xs shadow-2xl">
+            <div className="mb-1.5 flex items-center justify-between border-b border-[var(--border-subtle)] pb-1.5">
+              <span className="font-semibold text-[var(--text-primary)]">
+                Thông số đường truyền
+              </span>
+              <span className={`font-semibold ${qualityMeta.color}`}>{qualityMeta.label}</span>
+            </div>
+            {connectionQuality.peerCount === 0 ? (
+              <p className="text-[var(--text-secondary)]">
+                Chưa có người khác trong phòng để đo ping.
+              </p>
+            ) : (
+              <div className="space-y-1 text-[var(--text-secondary)]">
+                <div className="flex justify-between gap-2">
+                  <span>Độ trễ (Ping):</span>
+                  <strong className="font-mono text-[var(--text-primary)]">
+                    {connectionQuality.rttMs !== null ? `${connectionQuality.rttMs} ms` : '--'}
+                  </strong>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span>Tuyến kết nối:</span>
+                  <strong className="text-[var(--text-primary)]">{routeLabel}</strong>
+                </div>
+                {connectionQuality.relayHost && (
+                  <div className="flex justify-between gap-2">
+                    <span>Trạm trung chuyển:</span>
+                    <strong className="truncate font-mono text-[11px] text-[#F97316]">
+                      {connectionQuality.relayHost}
+                    </strong>
+                  </div>
+                )}
+                <div className="flex justify-between gap-2">
+                  <span>Mất gói tin:</span>
+                  <strong className="font-mono text-[var(--text-primary)]">
+                    {connectionQuality.packetLossPct ?? 0}%
+                  </strong>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Mic toggle (REQ-030) */}
