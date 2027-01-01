@@ -22,6 +22,10 @@ import {
   measureConnectionQuality,
   type ConnectionQualitySnapshot,
 } from '@/lib/webrtc/stats-monitor';
+import {
+  startNativeCallService,
+  stopNativeCallService,
+} from '@/lib/native-bridge';
 
 interface UseRoomCallOptions {
   roomId: string | null;
@@ -281,6 +285,11 @@ export function useRoomCall({
   useEffect(() => {
     if (!roomId || typeof window === 'undefined') return;
 
+    // 0. If running inside the native Android WithVu.apk wrapper, start the Android
+    // Foreground Microphone Service (FOREGROUND_SERVICE_MICROPHONE) so Android OS
+    // keeps the mic alive even when switching apps or turning off the screen.
+    startNativeCallService('Phòng gọi With Vu');
+
     const createSubAudibleWavBlobUrl = (): string | null => {
       try {
         const sampleRate = 8000;
@@ -411,6 +420,7 @@ export function useRoomCall({
     window.addEventListener('touchstart', handleGestureUnlock, { passive: true });
 
     return () => {
+      stopNativeCallService();
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('pointerdown', handleGestureUnlock);

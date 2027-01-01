@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { Download, Share, PlusSquare, ExternalLink, MoreVertical, Copy, Check, X } from 'lucide-react';
+import { isWithVuNativeApp } from '@/lib/native-bridge';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -33,6 +34,7 @@ export function InstallAppButton({ onInstalled }: InstallAppButtonProps) {
     if (typeof window === 'undefined') return;
 
     const standalone =
+      isWithVuNativeApp() ||
       window.matchMedia('(display-mode: standalone)').matches ||
       Boolean((window.navigator as Navigator & { standalone?: boolean }).standalone);
     setIsStandalone(standalone);

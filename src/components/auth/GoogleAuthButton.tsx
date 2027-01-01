@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import { getSiteUrl } from '@/lib/env';
 import { mapAuthErrorToVietnamese } from '@/lib/auth-errors';
+import { isWithVuNativeApp, openNativeExternalAuth } from '@/lib/native-bridge';
 
 interface GoogleAuthButtonProps {
   label?: string;
@@ -21,6 +22,31 @@ export function GoogleAuthButton({
     onError('');
     try {
       const supabase = createClient();
+      const nativeApp = isWithVuNativeApp();
+
+      if (nativeApp) {
+        // Inside WithVu.apk WebView, Google blocks embedded WebViews (403 disallowed_useragent).
+        // Open OAuth in Chrome Custom Tabs and return via withvu://auth/callback deep link.
+        const { data, error } = await supabase.auth.signInWithOAuth({
+          provider: 'google',
+          options: {
+            redirectTo: 'withvu://auth/callback',
+            skipBrowserRedirect: true,
+            queryParams: {
+              prompt: 'select_account',
+            },
+          },
+        });
+        if (error || !data?.url) {
+          onError(error ? mapAuthErrorToVietnamese(error.message) : 'Không thể mở đăng nhập Google.');
+          setLoading(false);
+          return;
+        }
+        openNativeExternalAuth(data.url);
+        setLoading(false);
+        return;
+      }
+
       const { error } = await supabase.auth.signInWithOAuth({
         provider: 'google',
         options: {
