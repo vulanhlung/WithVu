@@ -245,16 +245,22 @@ export class PeerManager {
 
   /**
    * Called when a mobile browser/PWA returns to foreground (`visibilitychange === 'visible'`)
-   * or network comes back online — immediately restarts any stalled/disconnected ICE links.
+   * or network comes back online — immediately restarts any stalled/disconnected ICE links
+   * and re-handshakes any participants that dropped while backgrounded.
    */
   recoverConnections(): void {
     if (this.destroyed || !this.ready) return;
-    for (const [remoteId, entry] of this.peers.entries()) {
+    for (const remoteId of this.knownParticipantIds) {
+      const entry = this.peers.get(remoteId);
+      if (!entry) {
+        this.announceJoin(remoteId, false);
+        continue;
+      }
       const ice = entry.pc.iceConnectionState;
       const conn = entry.pc.connectionState;
-      if (ice === 'failed' || conn === 'failed') {
+      if (ice === 'failed' || conn === 'failed' || ice === 'closed' || conn === 'closed') {
         this.reconnectPeer(remoteId);
-      } else if (ice === 'disconnected' || conn === 'disconnected') {
+      } else if (ice === 'disconnected' || conn === 'disconnected' || ice === 'new') {
         if (this.selfId > remoteId) {
           void this.triggerOffer(entry, { iceRestart: true });
         } else {

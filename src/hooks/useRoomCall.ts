@@ -273,46 +273,78 @@ export function useRoomCall({
     peerManagerRef.current.syncParticipantIds(participantIds);
   }, [roomId, participantIds]);
 
-  // Keep mobile PWA calls alive in the background (Silent AudioContext KeepAlive + MediaSession),
-  // prevent screen sleep while watching (WakeLock), and immediately recover ICE on foreground return.
+  // Keep mobile PWA/browser calls alive in the background:
+  // Android Chrome only keeps background tabs unfrozen when there is an ACTIVE audible
+  // HTML <audio> element (pure-zero AudioContext gain=0 fails Chromium's IsAudible check!).
+  // We generate a tiny 2s sub-audible (-81 dBFS, 25Hz) PCM WAV blob played at low volume
+  // paired with MediaSession handlers so Android keeps WebRTC + WebSockets alive on tab switch.
   useEffect(() => {
     if (!roomId || typeof window === 'undefined') return;
 
-    // 1. Silent AudioContext keepalive prevents Chrome Android from freezing background tabs
-    let keepAliveCtx: AudioContext | null = null;
-    let silentBufferSrc: AudioBufferSourceNode | null = null;
-
-    const startSilentAudioKeepAlive = () => {
+    const createSubAudibleWavBlobUrl = (): string | null => {
       try {
-        const AudioCtxCtor =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-        if (!AudioCtxCtor) return;
+        const sampleRate = 8000;
+        const numSamples = sampleRate * 2; // 2 seconds = exact 50 cycles of 25Hz (zero click on loop)
+        const buffer = new ArrayBuffer(44 + numSamples * 2);
+        const view = new DataView(buffer);
+        const writeStr = (offset: number, str: string) => {
+          for (let i = 0; i < str.length; i++) {
+            view.setUint8(offset + i, str.charCodeAt(i));
+          }
+        };
+        writeStr(0, 'RIFF');
+        view.setUint32(4, 36 + numSamples * 2, true);
+        writeStr(8, 'WAVE');
+        writeStr(12, 'fmt ');
+        view.setUint32(16, 16, true); // PCM chunk size
+        view.setUint16(20, 1, true); // PCM format
+        view.setUint16(22, 1, true); // Mono
+        view.setUint32(24, sampleRate, true);
+        view.setUint32(28, sampleRate * 2, true);
+        view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true);
+        writeStr(36, 'data');
+        view.setUint32(40, numSamples * 2, true);
 
-        if (!keepAliveCtx) {
-          keepAliveCtx = new AudioCtxCtor();
-          const buffer = keepAliveCtx.createBuffer(1, 1, 22050);
-          const src = keepAliveCtx.createBufferSource();
-          src.buffer = buffer;
-          src.loop = true;
-          const zeroGain = keepAliveCtx.createGain();
-          zeroGain.gain.value = 0;
-          src.connect(zeroGain);
-          zeroGain.connect(keepAliveCtx.destination);
-          src.start(0);
-          silentBufferSrc = src;
+        for (let i = 0; i < numSamples; i++) {
+          // 25Hz sine with ±4/32767 amplitude (~ -78 dBFS): completely inaudible on phone speakers
+          // yet non-zero PCM so Chromium Android activates the Foreground Media Session.
+          const sample = Math.round(Math.sin((2 * Math.PI * 25 * i) / sampleRate) * 4);
+          view.setInt16(44 + i * 2, sample, true);
         }
-        if (keepAliveCtx.state === 'suspended') {
-          void keepAliveCtx.resume().catch(() => {});
-        }
+
+        const blob = new Blob([buffer], { type: 'audio/wav' });
+        return URL.createObjectURL(blob);
       } catch {
-        // Ignore autoplay restriction until first user gesture
+        return null;
       }
     };
 
-    startSilentAudioKeepAlive();
+    const wavBlobUrl = createSubAudibleWavBlobUrl();
+    let keepAliveAudio: HTMLAudioElement | null = null;
 
-    // 2. Claim MediaSession status so Android treats this tab/PWA as an active call
+    if (wavBlobUrl) {
+      keepAliveAudio = document.createElement('audio');
+      keepAliveAudio.src = wavBlobUrl;
+      keepAliveAudio.loop = true;
+      keepAliveAudio.volume = 0.08;
+      keepAliveAudio.setAttribute('playsinline', 'true');
+      keepAliveAudio.className = 'sr-only';
+      document.body.appendChild(keepAliveAudio);
+    }
+
+    const startKeepAlivePlayback = () => {
+      if (!keepAliveAudio) return;
+      if (keepAliveAudio.paused) {
+        void keepAliveAudio.play().catch(() => {
+          // Autoplay will unlock automatically on the first tap/click
+        });
+      }
+    };
+
+    startKeepAlivePlayback();
+
+    // 2. Claim MediaSession status + handlers so Android shows an active call session
     if ('mediaSession' in navigator) {
       try {
         navigator.mediaSession.metadata = new MediaMetadata({
@@ -324,6 +356,13 @@ export function useRoomCall({
           ],
         });
         navigator.mediaSession.playbackState = 'playing';
+        navigator.mediaSession.setActionHandler('play', () => {
+          startKeepAlivePlayback();
+        });
+        navigator.mediaSession.setActionHandler('pause', () => {
+          // Keep background call session active if OS sends transient pause
+          startKeepAlivePlayback();
+        });
       } catch {
         // Ignore browsers with partial MediaSession support
       }
@@ -348,37 +387,48 @@ export function useRoomCall({
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
-        startSilentAudioKeepAlive();
+        startKeepAlivePlayback();
         void requestWakeLock();
         peerManagerRef.current?.recoverConnections();
+      } else {
+        // Ensure keepalive audio is running right as the tab transitions to background
+        startKeepAlivePlayback();
       }
     };
 
     const handleOnline = () => {
+      startKeepAlivePlayback();
       peerManagerRef.current?.recoverConnections();
     };
 
     const handleGestureUnlock = () => {
-      startSilentAudioKeepAlive();
+      startKeepAlivePlayback();
     };
 
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('online', handleOnline);
     window.addEventListener('pointerdown', handleGestureUnlock, { passive: true });
+    window.addEventListener('touchstart', handleGestureUnlock, { passive: true });
 
     return () => {
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('pointerdown', handleGestureUnlock);
+      window.removeEventListener('touchstart', handleGestureUnlock);
 
-      try {
-        silentBufferSrc?.stop();
-        silentBufferSrc?.disconnect();
-        if (keepAliveCtx && keepAliveCtx.state !== 'closed') {
-          void keepAliveCtx.close().catch(() => {});
+      if (keepAliveAudio) {
+        try {
+          keepAliveAudio.pause();
+          keepAliveAudio.removeAttribute('src');
+          keepAliveAudio.load();
+          keepAliveAudio.remove();
+        } catch {
+          // Ignore audio element cleanup errors
         }
-      } catch {
-        // Ignore AudioContext cleanup errors
+        keepAliveAudio = null;
+      }
+      if (wavBlobUrl) {
+        URL.revokeObjectURL(wavBlobUrl);
       }
 
       if (wakeLock) {
@@ -387,6 +437,8 @@ export function useRoomCall({
       }
       if ('mediaSession' in navigator) {
         try {
+          navigator.mediaSession.setActionHandler('play', null);
+          navigator.mediaSession.setActionHandler('pause', null);
           navigator.mediaSession.playbackState = 'none';
           navigator.mediaSession.metadata = null;
         } catch {

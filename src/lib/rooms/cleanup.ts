@@ -39,7 +39,7 @@ export async function cleanupEmptyRoom(roomId: string, deleteIfTemporary = true)
   }
 }
 
-const STALE_CONNECTED_TIMEOUT_MS = 90_000; // 90s grace (handles throttled mobile background timers)
+const STALE_CONNECTED_TIMEOUT_MS = 180_000; // 3 min grace (handles Android/iOS 60s background timer throttling)
 
 /**
  * Evicts both:

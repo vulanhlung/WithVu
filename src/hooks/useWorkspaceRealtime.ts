@@ -171,11 +171,12 @@ export function useWorkspaceRealtime({
   useEffect(() => {
     if (!currentRoomId) return;
 
-    const sendHeartbeat = (action: 'ping' | 'reconnecting') => {
+    const sendHeartbeat = (action: 'ping' | 'reconnecting', keepalive = false) => {
       void fetch(`/api/rooms/${currentRoomId}/heartbeat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action }),
+        ...(keepalive ? { keepalive: true } : {}),
       }).catch(() => {});
     };
 
@@ -199,9 +200,14 @@ export function useWorkspaceRealtime({
       /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && navigator.onLine) {
+      if (!navigator.onLine) return;
+      if (document.visibilityState === 'visible') {
         sendHeartbeat('ping');
         handlersRef.current.onRoomsChanged();
+      } else if (document.visibilityState === 'hidden') {
+        // Stamp a fresh liveness ping right as the tab moves to background so the
+        // 3-minute mobile grace window starts clean before Android throttles timers.
+        sendHeartbeat('ping', true);
       }
     };
 

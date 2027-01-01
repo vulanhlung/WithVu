@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { requireApprovedUser } from '@/lib/supabase/require-auth';
 
-type TurnProvider = 'cloudflare' | 'turnix' | 'metered' | 'static' | 'none';
+type TurnProvider = 'cloudflare' | 'xirsys' | 'turnix' | 'metered' | 'static' | 'none';
 
 interface IceServersDiagnostics {
   turnixOnlineRegions: string[];
@@ -20,9 +20,10 @@ interface IceServersResponse {
 const CLOUDFLARE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 let cloudflareCache: { iceServers: RTCIceServer[]; expiresAt: number } | null = null;
 
-// Short server-side cache (10 minutes) for Metered TURN credentials
+// Short server-side cache (10 minutes) for Metered & Xirsys TURN credentials
 const METERED_CACHE_TTL_MS = 10 * 60 * 1000;
 let meteredCache: { iceServers: RTCIceServer[]; expiresAt: number } | null = null;
+let xirsysCache: { iceServers: RTCIceServer[]; expiresAt: number } | null = null;
 
 // Cache Turnix online regions list (15 minutes) so we never route Vietnam users to Germany
 // if Singapore is temporarily offline while Korea/Australia is online.
@@ -400,6 +401,67 @@ async function fetchMeteredTurnServers(): Promise<RTCIceServer[]> {
   }
 }
 
+async function fetchXirsysTurnServers(): Promise<RTCIceServer[]> {
+  const ident = process.env.XIRSYS_IDENT?.trim();
+  const secret = process.env.XIRSYS_SECRET?.trim();
+  const channel = process.env.XIRSYS_CHANNEL?.trim();
+
+  if (!ident || !secret || !channel) return [];
+
+  if (xirsysCache && xirsysCache.expiresAt > Date.now()) {
+    return xirsysCache.iceServers;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3000);
+
+  try {
+    const basicAuth = Buffer.from(`${ident}:${secret}`).toString('base64');
+    const endpoint = `https://global.xirsys.net/_turn/${encodeURIComponent(channel)}`;
+    const res = await fetch(endpoint, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Basic ${basicAuth}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ format: 'urls' }),
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+
+    if (!res.ok) return [];
+
+    const data = (await res.json().catch(() => null)) as {
+      v?: { iceServers?: RTCIceServer | RTCIceServer[] };
+    } | null;
+    const raw = data?.v?.iceServers;
+    const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+
+    const validServers = list
+      .filter(
+        (item): item is RTCIceServer =>
+          Boolean(item && typeof item === 'object' && 'urls' in item)
+      )
+      .map((item) => {
+        if (!Array.isArray(item.urls)) return item;
+        return { ...item, urls: sortTurnUrlsPreferUdp(item.urls) };
+      });
+
+    if (validServers.length > 0) {
+      xirsysCache = {
+        iceServers: validServers,
+        expiresAt: Date.now() + METERED_CACHE_TTL_MS,
+      };
+    }
+
+    return validServers;
+  } catch {
+    clearTimeout(timeout);
+    return [];
+  }
+}
+
 export async function GET(request: Request) {
   const auth = await requireApprovedUser();
   if (!auth.ok) return auth.response;
@@ -412,8 +474,9 @@ export async function GET(request: Request) {
   const clientIp = forwardedFor ? forwardedFor.split(',')[0]?.trim() || null : null;
 
   // Fetch configured TURN providers in parallel so ICE can pick the lowest-latency route
-  const [cloudflareTurns, turnixResult, meteredTurns] = await Promise.all([
+  const [cloudflareTurns, xirsysTurns, turnixResult, meteredTurns] = await Promise.all([
     fetchCloudflareTurnServers(),
+    fetchXirsysTurnServers(),
     fetchTurnixTurnServers(clientIp, auth.profile.id),
     fetchMeteredTurnServers(),
   ]);
@@ -426,7 +489,7 @@ export async function GET(request: Request) {
       return urls.some((u) => typeof u === 'string' && /^turns?:/i.test(u));
     });
 
-  // Priority 1: Cloudflare Realtime TURN (1 TB/mo)
+  // Priority 1: Cloudflare Realtime TURN (1 TB/mo, Vietnam/Singapore PoPs)
   const cfTurnOnly = extractTurnOnly(cloudflareTurns);
   if (cfTurnOnly.length > 0) {
     const payload: IceServersResponse = {
@@ -437,10 +500,21 @@ export async function GET(request: Request) {
     return NextResponse.json(payload, { headers: { 'Cache-Control': 'no-store' } });
   }
 
-  // Priority 2: Prefer Asia-Pacific relays first.
+  // Priority 2: Xirsys TURN (Singapore/Tokyo/Hong Kong PoPs)
+  const xirsysTurnOnly = extractTurnOnly(xirsysTurns);
+  if (xirsysTurnOnly.length > 0) {
+    const payload: IceServersResponse = {
+      iceServers: [...stunServers, ...xirsysTurnOnly.slice(0, 1)],
+      hasTurn: true,
+      turnProvider: 'xirsys',
+    };
+    return NextResponse.json(payload, { headers: { 'Cache-Control': 'no-store' } });
+  }
+
+  // Priority 3: Prefer Asia-Pacific relays first.
   // If Turnix's Singapore/Korea/Australia node is online, put Turnix first.
-  // If Turnix fell back to Europe/US (e.g. eu-central.turnix.io ~350ms from Vietnam),
-  // put Metered/Static TURN FIRST so closer global relays win over Germany!
+  // If Turnix fell back to Europe/US (e.g. eu-central.turnix.io ~350-395ms from Vietnam),
+  // put Metered/Static TURN (e.g. ExpressTURN / Metered) FIRST so closer relays win over Germany!
   const turnixTurnOnly = extractTurnOnly(turnixResult.servers);
   const meteredTurnOnly = extractTurnOnly(meteredTurns);
   const staticTurnOnly = extractTurnOnly(staticTurns);
