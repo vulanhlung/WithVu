@@ -4,6 +4,7 @@ import { requireApprovedUser } from '@/lib/supabase/require-auth';
 type TurnProvider = 'cloudflare' | 'xirsys' | 'turnix' | 'metered' | 'static' | 'none';
 
 interface IceServersDiagnostics {
+  cloudflareStatus: string;
   turnixOnlineRegions: string[];
   turnixPickedRegion: string | null;
   turnixIsAsia: boolean;
@@ -109,14 +110,19 @@ function getStaticTurnServers(): RTCIceServer[] {
   return [...primary, ...backup];
 }
 
-async function fetchCloudflareTurnServers(): Promise<RTCIceServer[]> {
+async function fetchCloudflareTurnServers(): Promise<{
+  servers: RTCIceServer[];
+  status: string;
+}> {
   const keyId = process.env.CLOUDFLARE_TURN_KEY_ID?.trim();
   const apiToken = process.env.CLOUDFLARE_TURN_API_TOKEN?.trim();
 
-  if (!keyId || !apiToken) return [];
+  if (!keyId || !apiToken) {
+    return { servers: [], status: 'missing-env' };
+  }
 
   if (cloudflareCache && cloudflareCache.expiresAt > Date.now()) {
-    return cloudflareCache.iceServers;
+    return { servers: cloudflareCache.iceServers, status: 'ok-cached' };
   }
 
   const controller = new AbortController();
@@ -136,7 +142,9 @@ async function fetchCloudflareTurnServers(): Promise<RTCIceServer[]> {
     });
     clearTimeout(timeout);
 
-    if (!res.ok) return [];
+    if (!res.ok) {
+      return { servers: [], status: `http-${res.status}` };
+    }
 
     const data = (await res.json().catch(() => ({}))) as {
       iceServers?: RTCIceServer | RTCIceServer[];
@@ -148,22 +156,29 @@ async function fetchCloudflareTurnServers(): Promise<RTCIceServer[]> {
         ? [data.iceServers]
         : [];
 
-    const validServers = rawList.filter(
-      (item): item is RTCIceServer =>
-        Boolean(item && typeof item === 'object' && 'urls' in item)
-    );
+    const validServers = rawList
+      .filter(
+        (item): item is RTCIceServer =>
+          Boolean(item && typeof item === 'object' && 'urls' in item)
+      )
+      .map((item) => {
+        if (!Array.isArray(item.urls)) return item;
+        return { ...item, urls: sortTurnUrlsPreferUdp(item.urls) };
+      });
 
     if (validServers.length > 0) {
       cloudflareCache = {
         iceServers: validServers,
         expiresAt: Date.now() + CLOUDFLARE_CACHE_TTL_MS,
       };
+      return { servers: validServers, status: 'ok' };
     }
 
-    return validServers;
-  } catch {
+    return { servers: [], status: 'empty-response' };
+  } catch (err) {
     clearTimeout(timeout);
-    return [];
+    const msg = err instanceof Error && err.name === 'AbortError' ? 'timeout' : 'fetch-error';
+    return { servers: [], status: msg };
   }
 }
 
@@ -474,7 +489,7 @@ export async function GET(request: Request) {
   const clientIp = forwardedFor ? forwardedFor.split(',')[0]?.trim() || null : null;
 
   // Fetch configured TURN providers in parallel so ICE can pick the lowest-latency route
-  const [cloudflareTurns, xirsysTurns, turnixResult, meteredTurns] = await Promise.all([
+  const [cloudflareResult, xirsysTurns, turnixResult, meteredTurns] = await Promise.all([
     fetchCloudflareTurnServers(),
     fetchXirsysTurnServers(),
     fetchTurnixTurnServers(clientIp, auth.profile.id),
@@ -490,12 +505,18 @@ export async function GET(request: Request) {
     });
 
   // Priority 1: Cloudflare Realtime TURN (1 TB/mo, Vietnam/Singapore PoPs)
-  const cfTurnOnly = extractTurnOnly(cloudflareTurns);
+  const cfTurnOnly = extractTurnOnly(cloudflareResult.servers);
   if (cfTurnOnly.length > 0) {
     const payload: IceServersResponse = {
       iceServers: [...stunServers, ...cfTurnOnly],
       hasTurn: true,
       turnProvider: 'cloudflare',
+      diagnostics: {
+        cloudflareStatus: cloudflareResult.status,
+        turnixOnlineRegions: turnixResult.onlineRegions,
+        turnixPickedRegion: turnixResult.pickedRegion,
+        turnixIsAsia: turnixResult.isAsia,
+      },
     };
     return NextResponse.json(payload, { headers: { 'Cache-Control': 'no-store' } });
   }
@@ -545,6 +566,7 @@ export async function GET(request: Request) {
     hasTurn: combinedTurns.length > 0,
     turnProvider,
     diagnostics: {
+      cloudflareStatus: cloudflareResult.status,
       turnixOnlineRegions: turnixResult.onlineRegions,
       turnixPickedRegion: turnixResult.pickedRegion,
       turnixIsAsia: turnixResult.isAsia,
